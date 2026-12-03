@@ -1,0 +1,68 @@
+name: Prune Release Images
+
+# When a stable release is published, deletes the disk images (the .7z and its
+# .sha256) attached to every older release, betas included, so the forge's
+# attachment storage doesn't grow by an image per release. The releases, their
+# notes and tags, and their update-manifest.json stay: devices read every
+# manifest in their update path, and in-place updates clone the tag, not the
+# image. Logic: .forgejo/prune_release_images.py; see docs/developer/releasing.md.
+#
+# - published: runs for stable releases only; a beta publish is skipped.
+# - workflow_dispatch: prune below a given stable release by hand. Defaults to
+#   a dry run that only lists what would be deleted.
+#
+# The GitHub mirror (sync-github.yml) keeps its copies of the images.
+# This file is not a build input (only main.yml is), so changing it doesn't
+# change the next release's update kind.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable release to prune below, e.g. 1.0.14 (its own image is kept)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Only list what would be deleted'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  prune:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: docker
+    container:
+      image: python:3.12-bookworm
+
+    env:
+      # How many stable releases keep their image: the newest N up to and
+      # including the one just published. 1 keeps only the new release's.
+      KEEP_STABLE: '1'
+
+    steps:
+    # Plain git instead of actions/checkout (see lint.yml).
+    - name: Checkout repository
+      run: |
+        git init -q .
+        git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+        git -c http.extraheader="Authorization: token $TOKEN" \
+          fetch -q --depth 1 origin "$GITHUB_SHA"
+        git checkout -q FETCH_HEAD
+      env:
+        TOKEN: ${{ github.token }}
+
+    # Deleting release files needs a token that can write releases: the
+    # RELEASE_TOKEN secret if set, else the job's own token (as in main.yml).
+    - name: Prune older release images
+      run: |
+        set -eu
+        export RELEASES_API="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY"
+        set -- "$VERSION" --keep-stable "$KEEP_STABLE"
+        if [ "${DRY_RUN:-false}" = true ]; then set -- "$@" --dry-run; fi
+        python3 .forgejo/prune_release_images.py "$@"
+      env:
+        TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+        VERSION: ${{ github.event.release.tag_name || inputs.version }}
+        DRY_RUN: ${{ inputs.dry_run }}
