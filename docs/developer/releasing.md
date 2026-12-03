@@ -56,10 +56,9 @@ deletes the built image and archive at the end, so they don't pile up.
 Release creation uses the `RELEASE_TOKEN` secret if it is set (a Forgejo access
 token with repository write scope), otherwise the job's own token. Forgejo's
 attachment size limit (and any reverse-proxy upload limit) must allow the
-`.7z`, and the disk holding Forgejo's attachments needs room for it: each
-release adds its image, so delete superseded betas' `.7z` files now and then
-(keep their `update-manifest.json`, which devices read to check the update
-path).
+`.7z`, and the disk holding Forgejo's attachments needs room for it. Each
+release adds an image of about 640 MB; publishing a stable release removes the
+older ones (see [Pruning old release images](#pruning-old-release-images)).
 
 Lint and Test run on any Docker-capable runner (label `docker`) in stock
 `python:3.12-bookworm` / `python:3.11-bookworm` images. All three workflows
@@ -190,6 +189,39 @@ copy is for people who find the project there.
   and the job says so.
 - **Runs on** the `docker` runner, in `python:3.12-bookworm`, and needs to reach
   `api.github.com` and `uploads.github.com`.
+
+## Pruning old release images
+
+The **Prune Release Images** workflow (`.forgejo/workflows/prune-releases.yml`,
+logic in `.forgejo/prune_release_images.py`) keeps the forge's attachment
+storage from growing by an image per release.
+
+- **When it runs.** When a **stable** release is published; publishing a beta
+  doesn't trigger it. It can also be run by hand (`workflow_dispatch`) with a
+  stable `version`. A manual run is a dry run unless `dry_run` is unticked, and
+  a dry run only lists what it would delete.
+- **What it deletes.** The image files, `kestrel-*.7z` and `kestrel-*.7z.sha256`,
+  from every published release below the new stable one, betas included. The
+  newest `KEEP_STABLE` stable releases (set in the workflow, default 1: only the
+  one just published) keep theirs.
+- **What it keeps.** Every release itself, with its notes, tag and
+  `update-manifest.json`. The Release workflow reads the release list to pick
+  the previous release for the manifest and the notes. The `updates` plugin reads
+  every manifest between a device's version and the latest to check the
+  in-place update path, and a missing manifest reads as "needs reflash". In-place
+  updates clone the release tag, so they never need an image. Releases newer than
+  the stable one (the next cycle's betas) and drafts aren't touched.
+- **Refuses** to delete anything unless the new release is published with its
+  own image attached, so the newest image is never the one lost. It exits non-zero
+  if the release list can't be read or a delete fails. A re-run is safe: a file
+  that is already gone counts as deleted.
+- **Older images** stay on the GitHub mirror wherever the GitHub sync copied
+  them (it copies every release published while `GH_TOKEN` is set). This
+  workflow never touches GitHub.
+- **Needs** a token that can write releases: the `RELEASE_TOKEN` secret if set,
+  otherwise the job's own token, as for the Release workflow.
+- **Not a build input.** Only `main.yml` counts for the update kind, so changing
+  this workflow doesn't make the next release reflash.
 
 ## Publishing the `kestrel-pi` package to PyPI
 
