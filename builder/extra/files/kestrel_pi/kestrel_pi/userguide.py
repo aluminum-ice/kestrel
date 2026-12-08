@@ -271,7 +271,7 @@ Restart capture after a change (`sudo systemctl restart kestrel-capture.service`
 
 **Prefer names.** A phone asks for a network by name, and a name entry covers that network whether or not the device has heard its AP yet, so whitelist your own networks by name. In a name, `*`, `?` and `[...]` work as wildcards: `Cafe*` covers every network whose name starts with "Cafe".
 
-**AP-less handshakes and the whitelist.** AngryOxide also answers phones that ask for a network they remember, which is how AP-less handshakes are captured. AngryOxide 0.9.5 and later check each of those answers against the whitelist's names. With an older AngryOxide, the device turns those answers off whenever the whitelist has entries (the capture log says so when capture starts), so it captures no AP-less handshakes until it is flashed with a release that ships 0.9.5. `angryoxide --version` shows which one a device has.
+**AP-less handshakes and the whitelist.** AngryOxide also answers phones that ask for a network they remember, which is how AP-less handshakes are captured. AngryOxide 0.9.5 and later, which this image ships, check each of those answers against the whitelist's names, so a device with a whitelist still captures AP-less handshakes from every other network. With an older AngryOxide (on a device flashed before 1.0.15), the device turns those answers off whenever the whitelist has entries, and the capture log says so when capture starts. `angryoxide --version` shows which one a device has.
 
 ### Where captures go, and housekeeping
 
