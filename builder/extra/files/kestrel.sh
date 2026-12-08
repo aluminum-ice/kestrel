@@ -2444,7 +2444,7 @@ settings_finish() {
                 if agent_has_model "$algo"; then
                     ( cmd_agent_set --policy learned ) || log "the learned policy wasn't set; see above"
                 else
-                    log "the learned policy needs a model first: sudo $PROG backup restore, or sudo $PROG agent import FILE"
+                    log "the learned policy needs a model first: sudo $PROG backup restore, or sudo $PROG agent import FILE --algorithm $algo"
                 fi
                 ;;
             plugin:*) ( cmd_plugins_enable "${item#plugin:}" ) \

@@ -168,5 +168,9 @@ See [Keeping the device updated](updates.md).
 | --- | --- |
 | `sudo kestrel settings export [-o FILE]` | Write the settings you changed from the shipped defaults to a file, to carry to a new image. With `-o` the file is written as you, mode `0600`, and never over an existing file; without it the settings go to the terminal. Secrets (API keys, the web password or token) are left out and named. |
 | `sudo kestrel settings export --with-secrets -o FILE [--yes]` | The same with the secrets in the file, in plain text. It asks first; `--yes` skips the question. |
+| `sudo kestrel settings import FILE [--dry-run] [--yes]` | Bring a saved settings file back. It lists what it will set, what it leaves out and why, then asks; `--dry-run` only lists, `--yes` skips the last question. A private update source or turning HTTPS off asks separately, and `--yes` never answers those. Capture, the agent and plugins that send data stay off. |
+| `sudo kestrel settings import --retry` / `--discard` | Try the kept boot-partition settings file again, or delete it. |
+| `sudo kestrel settings status` | What the last import set, what it left out and why, and what's still off. |
+| `sudo kestrel settings finish [--only ITEM,...]` | Turn back on what was on before the import (capture, the agent, the learned policy, plugins that send data). It asks for the authorized-use acknowledgment (type `yes`) when this image has none. `--only capture,wpa-sec` limits it. |
 
 See [Moving your settings to a new image](updates.md#moving-your-settings-to-a-new-image).

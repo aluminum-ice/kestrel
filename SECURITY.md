@@ -37,6 +37,7 @@ In scope: everything in this repository, including:
 - the web dashboard;
 - Bluetooth and Wi-Fi onboarding;
 - the update path;
+- the settings import (`kestrel settings import`, the dashboard's Import settings upload and its "Settings imported" card), which reads a file the operator supplies and writes the device's configuration as root;
 - the `census` plugin's DHT client, which handles responses from untrusted hosts on the internet, and the census desktop report (`tools/census-report/`);
 - the release workflow.
 

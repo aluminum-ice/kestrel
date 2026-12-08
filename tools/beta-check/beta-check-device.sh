@@ -3248,7 +3248,7 @@ cat >>"$raw" <<'EOF'
 31.6  sudo kestrel agent train-now still starts a training run, and sudo
       kestrel remote-train now still asks for a pull (the agent's and remote-
       train's logs show them)
-31.7  sudo kestrel plugins set updates timeout=30 works from the terminal, and
+31.7  sudo kestrel plugins enable updates --set timeout=30 works from the terminal, and
       the dashboard can't change it
 31.8  beta updates are now switched from the terminal: sudo kestrel plugins
       set updates beta=false stops offering betas, and beta=true offers this

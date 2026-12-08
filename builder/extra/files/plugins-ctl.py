@@ -2206,7 +2206,7 @@ def _plan_core(plan, table, key, value, ctx, web_group):
         elif value == "learned" and not has_agent_model(ctx["algorithm"]):
             plan.was_on.append({"item": "learned-policy", "hint": (
                 "bring a model back first: sudo kestrel backup restore, or "
-                "sudo kestrel agent import FILE")})
+                "sudo kestrel agent import FILE --algorithm %s" % ctx["algorithm"])})
         else:
             plan.take(table, key, config_set_module().toml_string(value), value)
     elif table == "web" and key in WEB_GROUP:

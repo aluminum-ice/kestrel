@@ -161,6 +161,49 @@ the other controls it needs the login on; with the login off it is read-only.
 The full list of keys, with types, defaults and recommendations, is the
 [configuration reference](config-reference.md).
 
+## Importing settings
+
+**Import settings**, at the bottom of the Advanced settings page, reads back a
+file saved with `sudo kestrel settings export` on this device or another (see
+[Moving your settings to a new image](updates.md#moving-your-settings-to-a-new-image)).
+It needs the login on, and it works only over HTTPS or on the device itself,
+because the file can hold secrets; over plain HTTP the section says so instead
+of showing the upload.
+
+1. Choose the file and tap **Preview**. Nothing is written yet. The device
+   checks the file and lists what it will set (a secret only as *set*, never
+   its value), what it leaves out and why (with the terminal command for
+   anything only the terminal can set), what was on before and stays off, and
+   which secrets to enter again.
+2. Tap **Apply** within ten minutes. The device checks the file again from
+   scratch, writes the settings in one go, and restarts the dashboard; the page
+   waits and returns to the dashboard.
+
+The dashboard upload sets only what the dashboard's own pages can: not the
+login, terminal-only options or the agent's algorithm and policy. Those are
+listed with the command to use; the terminal and boot-partition imports can set
+them (the table in [Bringing your settings back](updates.md#bringing-your-settings-back)).
+
+### The "Settings imported" card
+
+After any import (dashboard, terminal or boot partition) that found capture,
+the learning agent or plugins that send data switched on in the file, the
+dashboard shows a **Settings imported** card at the top, because an import
+never switches those on itself:
+
+- Each item is ticked to turn back on; untick any you want left off.
+- If this image has no authorized-use acknowledgment yet, the card shows it
+  with a box that is **never ticked for you**. Capture and plugins that send
+  data come on only once you tick it.
+- **Turn them back on** turns on the ticked items, each checked exactly as its
+  own control does; the page then lists each one as on, or why not (a plugin
+  still missing its API key, say). An item that can't come on yet stays on the
+  card.
+- **Not now** hides the card for that import.
+
+If a settings file on the boot partition couldn't be imported, the card says
+why and names the commands to retry or discard it.
+
 ## Security notes
 
 The page binds to the management interfaces and loopback only (never the capture

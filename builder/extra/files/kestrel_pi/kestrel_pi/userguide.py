@@ -683,7 +683,7 @@ Your `config.toml` is not overwritten. New keys fall back to their built-in defa
 
 ### Beta updates
 
-Releases are stable (`1.2.3`) or beta (`1.3.0-beta.1`). Only stable releases are offered unless you turn on the `beta` option, from the terminal: `sudo kestrel plugins set updates beta=true` (the config page shows it read-only, because the root update engine acts on it). With it on you are offered the newest release of either kind, and a beta device is offered the final release once it is out. Turning it off never downgrades you: you stay on your beta until a newer stable release arrives. `kestrel update status` shows the channel.
+Releases are stable (`1.2.3`) or beta (`1.3.0-beta.1`). Only stable releases are offered unless you turn on the `beta` option, from the terminal: `sudo kestrel plugins enable updates --set beta=true` (the config page shows it read-only, because the root update engine acts on it). With it on you are offered the newest release of either kind, and a beta device is offered the final release once it is out. Turning it off never downgrades you: you stay on your beta until a newer stable release arrives. `kestrel update status` shows the channel.
 
 ### Updating from a private repo
 
@@ -703,7 +703,7 @@ read -rs TOKEN; printf '%s\n' "$TOKEN" | sudo kestrel plugins enable updates --s
 sudo kestrel plugins enable updates --set token=
 ```
 
-Keys under `[plugins.updates]`: `enabled` (default `false`), `repo` (the project's public repo by default; override for a fork), `host` (the Forgejo or Gitea server hosting `repo`, `https://` only; the project's server by default), `token` (default empty; masked secret), `check_interval_seconds` (default `21600`), `timeout` (default `30`, held to 5-120), `beta` (default `false`; also offer beta releases), `backup_timeout_seconds` (default `180`; `0` waits indefinitely, else held to 30-3600). `repo`, `host`, `token`, `beta`, `timeout` and `backup_timeout_seconds` are set from the terminal only (`sudo kestrel plugins set updates ...`). A wrong or expired token shows as an HTTP 401/403 from the server in the daemon log.
+Keys under `[plugins.updates]`: `enabled` (default `false`), `repo` (the project's public repo by default; override for a fork), `host` (the Forgejo or Gitea server hosting `repo`, `https://` only; the project's server by default), `token` (default empty; masked secret), `check_interval_seconds` (default `21600`), `timeout` (default `30`, held to 5-120), `beta` (default `false`; also offer beta releases), `backup_timeout_seconds` (default `180`; `0` waits indefinitely, else held to 30-3600). `repo`, `host`, `token`, `beta`, `timeout` and `backup_timeout_seconds` are set from the terminal only (`sudo kestrel plugins enable updates --set KEY=VALUE`). A wrong or expired token shows as an HTTP 401/403 from the server in the daemon log.
 
 ### Moving your settings to a new image
 
@@ -717,7 +717,31 @@ Only the settings you changed from the shipped defaults go in the file, so the n
 
 Secrets (API keys, alert tokens, the web password or token) are left out, and the command names the ones it left out. Add `--with-secrets` to carry them too; the file then holds them in plain text, so keep it private and delete it once the new image is set up.
 
-The file never carries the authorized-use acknowledgment: on the new image, capture and the plugins that send data off the device stay off until you turn them on and acknowledge again. It also leaves out Wi-Fi networks, captures and models (`kestrel backup restore` brings those back), the SSH keys for `backup` and `remote-train`, the HTTPS certificate, `/etc/default/kestrel`, face packs and your own plugins. A later release reads the file back on the new image.
+The file never carries the authorized-use acknowledgment. It also leaves out Wi-Fi networks, captures and models (`kestrel backup restore` brings those back), the SSH keys for `backup` and `remote-train`, the HTTPS certificate, `/etc/default/kestrel`, face packs and your own plugins.
+
+#### Bringing your settings back
+
+There are three ways to read the file back on the new image. Each checks every setting the way the device's own pages do, shows or reports what it set and what it left out, and writes `config.toml` all at once or not at all.
+
+- **On the boot partition, before first boot.** Copy the file to the card's boot partition as `kestrel-settings.toml` (next to `kestrel-wifi.txt`). On boot it is moved off the card into a folder only root can read, applied before any service starts, and deleted. A file that can't be imported (for example, one saved by a newer release than the card's) is kept in that folder instead, and `sudo kestrel settings status` says why: once that's fixed (after updating the device, say), run `sudo kestrel settings import --retry`, or delete it with `sudo kestrel settings import --discard`.
+- **From the terminal:** `sudo kestrel settings import kestrel-settings.toml`. It lists what it will set and leave out, then asks. `--dry-run` only lists.
+- **On the dashboard:** **Advanced settings**, then **Import settings** at the bottom. Choose the file and tap **Preview** to see what it changes, then **Apply**. The upload works only over HTTPS (or on the device itself), because the file can hold secrets, and the preview never shows a secret's value.
+
+What each way can set:
+
+| In the file | Boot partition | Terminal | Dashboard |
+| --- | --- | --- | --- |
+| The settings on the Settings page, plugin options and their secrets | yes | yes | yes |
+| Capture whitelist | added to what's there | added to what's there | added to what's there |
+| Terminal-only plugin options (such as `face_pack`, `beta`) and lists such as `extra_args` | yes | yes | no: listed with the command |
+| The dashboard login (`[web]` `auth`, `username`, `password`, `token`, ports, HTTPS) | yes, all together | yes, all together | no |
+| Turning HTTPS off | no | after a question | no |
+| A private update source (`updates` `host`, `repo`, `token`) | no | after a question | no |
+| The agent's algorithm and policy | yes | yes | no: the Agent page |
+
+**Nothing that transmits or sends data comes back on by itself.** If capture, the learning agent or a plugin that sends data off the device (wpa-sec, WiGLE, census, alerts, updates, backup, remote training) was on, the import leaves it off and lists it. The dashboard then shows a **Settings imported** card listing them, each ticked to turn back on; untick any you want left off. Turning capture or such a plugin back on asks for the authorized-use confirmation again, which is never ticked for you. **Not now** hides the card. From the terminal, `sudo kestrel settings finish` does the same and asks you to type `yes`; `--only capture,wpa-sec` limits it. The learned policy comes back once the agent has a model again (`sudo kestrel backup restore`, or import one).
+
+`sudo kestrel settings status` shows what the last import set, what it left out and why, and what's still off. A file can be read back on the release that wrote it or a later one, from 1.0.14 on.
 
 ### If you get locked out after an update
 
@@ -802,6 +826,10 @@ This is the same mechanism as the first-boot Wi-Fi staging, and it works at any 
 | `kestrel update check` | Re-check for a new release now, ignoring the interval. |
 | `kestrel update apply` | Verify, fetch and apply the latest app-layer release (`--ref TAG` for a named one, `--force` to override the safety checks). |
 | `kestrel settings export -o FILE [--with-secrets]` | Save the settings you changed to a file to carry to a new image (secrets only with `--with-secrets`). |
+| `kestrel settings import FILE [--dry-run]` | Bring a saved settings file back; shows what it sets and leaves out, then asks. |
+| `kestrel settings import --retry\|--discard` | Try a kept boot-partition settings file again, or delete it. |
+| `kestrel settings status` | What the last import set, left out, and what's still off. |
+| `kestrel settings finish [--only ITEM,...]` | Turn back on what was on before the import, with the authorized-use confirmation. |
 
 ---
 

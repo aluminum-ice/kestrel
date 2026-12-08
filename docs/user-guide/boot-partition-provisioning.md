@@ -1,7 +1,8 @@
 # Preparing the card before first boot (boot-partition files)
 
-You can set up Wi-Fi and the capture whitelist **before the device ever boots**,
-and install a trained learning-agent model at any time, by dropping files onto
+You can set up Wi-Fi, the capture whitelist and the settings you saved from
+another image **before the device ever boots**, and install a trained
+learning-agent model at any time, by dropping files onto
 the card's **boot partition**. This is the fastest way to stage a device for the
 field: flash the image, drop the files, eject, and the device picks them up when
 it boots — no SSH, no screen, no keyboard needed.
@@ -117,12 +118,44 @@ algorithm like this, in order:
 Switching between installed algorithms later is instant: the device reloads that
 algorithm's saved model instead of retraining.
 
+## Restore settings — `kestrel-settings.toml`
+
+The settings file you saved on the old image with
+`sudo kestrel settings export -o kestrel-settings.toml` (see
+[Moving your settings to a new image](updates.md#moving-your-settings-to-a-new-image))
+can go straight onto the new card. Copy it to the boot partition, named
+exactly `kestrel-settings.toml`.
+
+On boot, before capture, the agent or the dashboard start:
+
+1. The file is **moved off the card** into a folder only root can read
+   (`/var/lib/kestrel/settings-import/`), so any secrets in it don't stay on a
+   card anyone can read in a computer.
+2. Every setting in it is checked, and the ones that pass are written to
+   `config.toml` at once. A `kestrel-whitelist.txt` dropped beside it is
+   applied first, and the settings file's whitelist entries are added to it.
+3. The file is deleted.
+
+It never switches on capture, the learning agent or a plugin that sends data
+off the device, even if they were on: the dashboard lists them to turn back on
+(see [Turning things back on](updates.md#turning-things-back-on)). A private
+update source and turning HTTPS off are left for the terminal import, which
+asks about them. `sudo kestrel settings status` shows what was set, what was
+left out and why.
+
+A file that can't be imported at all (for example, one saved by a newer
+release than the card's) is **kept** in that root-only folder rather than on the
+card, and `sudo kestrel settings status` says why. Once that's fixed (after
+updating the device, say), run `sudo kestrel settings import --retry`, or delete
+it with `sudo kestrel settings import --discard`. It is never deleted on a
+timer.
+
 ## Notes
 
 - Use a plain-text editor and save as UTF-8; don't let it add a `.txt.txt`
   extension or rich-text formatting.
 - Raspberry Pi Imager's own customization (Wi-Fi, hostname, SSH) also still
   works alongside these files.
-- The files above (Wi-Fi, the capture whitelist, and a trained agent model) are
-  the supported boot-partition inputs; everything else is configured on the
-  device after first boot.
+- The files above (Wi-Fi, the capture whitelist, a trained agent model and a
+  saved settings file) are the supported boot-partition inputs; everything
+  else is configured on the device after first boot.
