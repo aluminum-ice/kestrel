@@ -27,12 +27,13 @@ own networks by name. In a name, `*`, `?` and `[...]` work as wildcards:
 ## AP-less handshakes and the whitelist
 
 AngryOxide also answers phones that ask for a network they remember, which is
-how AP-less handshakes are captured. AngryOxide 0.9.5 and later check each of
-those answers against the whitelist's names. With an older AngryOxide, the
-capture launcher turns those answers off (`--disable-roguem2`) whenever the
-whitelist has entries, and says so in the capture log when capture starts. A
-device with a whitelist then captures no AP-less handshakes until it is flashed
-with a release that ships 0.9.5. `angryoxide --version` shows which one a
+how AP-less handshakes are captured. AngryOxide 0.9.5 and later, which the
+image ships from Kestrel 1.0.15, check each of those answers against the
+whitelist's names, so a device with a whitelist still captures AP-less
+handshakes from every other network. With an older AngryOxide (a device flashed
+before 1.0.15), the capture launcher turns those answers off
+(`--disable-roguem2`) whenever the whitelist has entries, and says so in the
+capture log when capture starts. `angryoxide --version` shows which one a
 device has.
 
 ## Setting it on the device

@@ -6,9 +6,11 @@ This is the stable surface the capture service exposes for the plugin system and
 the reinforcement-learning agent. It is the promise about what stays put, so
 those consumers can build against it without reading the implementation. It is
 versioned: a change that breaks a consumer bumps `contract_version`. Pinning
-AngryOxide (v0.9.4) is what lets this stay stable; an AngryOxide bump is a
+AngryOxide (v0.9.5) is what lets this stay stable; an AngryOxide bump is a
 contract review, not a drop-in. (v0.9.3 to v0.9.4 changed only how AngryOxide
-writes its kismet database, which nothing here reads, so it needed no new
+writes its kismet database, which nothing here reads; v0.9.4 to v0.9.5 only
+checks the whitelist's names before every rogue M2 answer and refreshes the
+vendor list, with the same flags and output files. Neither needed a new
 contract version.)
 
 Version 2 added the best-effort in-range readout (`capture-status.json`, under
