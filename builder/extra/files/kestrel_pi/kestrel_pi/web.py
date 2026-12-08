@@ -4579,15 +4579,16 @@ def _render_import_card(control):
     gated = [i["item"] for i in items
              if i["item"] == "capture" or i["item"].startswith("plugin:")]
     if gated and not control.get("acked"):
-        texts = []
+        texts, claims = [], []
         if "capture" in gated:
             texts.append(CAPTURE_ACK_TEXT)
+            claims.append("to test the networks in range")
         if any(g.startswith("plugin:") for g in gated):
             texts.append(NETWORK_ACK_TEXT)
+            claims.append("to collect and share this data")
         ack = ('<div class="ack">' + "".join("<p>" + _esc(t) + "</p>" for t in texts)
                + '<label class="check"><input type="checkbox" name="ack" value="yes"> '
-               "I am authorized to test the networks in range, and to collect and "
-               "share this data.</label></div>")
+               "I am authorized " + _esc(", and ".join(claims)) + ".</label></div>")
     return ('<form method="post" class="card pad" action="'
             + _esc(_url("/settings/import/finish", control)) + '">' + head
             + _csrf_field(control)

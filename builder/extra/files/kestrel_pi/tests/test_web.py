@@ -4074,6 +4074,17 @@ def test_the_card_lists_what_was_on_and_never_ticks_the_acknowledgment(monkeypat
     assert 'name="ack" value="yes">' in body
     assert 'name="ack" value="yes" checked' not in body
     assert "Re-enter the API key" in body
+    assert ("I am authorized to test the networks in range, and to collect and "
+            "share this data." in body)
+
+
+def test_the_cards_confirmation_names_only_what_it_covers(monkeypatch, tmp_path):
+    client, _ = _import_client(monkeypatch, tmp_path)
+    _report(tmp_path, {"id": "ef56", "outcome": "applied",
+                       "was_on": [{"item": "plugin:ntfy", "hint": ""}]})
+    body = client.get("/", headers=_basic()).get_data(as_text=True)
+    assert "I am authorized to collect and share this data." in body
+    assert "networks in range" not in body
 
 
 def test_the_card_sends_the_ack_only_when_ticked_and_hides_once_dismissed(monkeypatch, tmp_path):

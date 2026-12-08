@@ -172,6 +172,6 @@ since = "1.0.15"
 path = "/"
 scenario = "settings-imported"
 focus = "Settings imported"
-lift = 40
+lift = 12
 alt = "The dashboard's Settings imported card: three plugins that send data, each ticked to turn back on, the authorized-use confirmation unticked, and Turn them back on and Not now buttons"
 caption = "After an import, anything that transmits or sends data stays off. The dashboard lists it to turn back on, and the authorized-use box is never ticked for you."
