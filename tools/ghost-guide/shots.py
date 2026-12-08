@@ -83,6 +83,52 @@ def frame_eink(panel):
     return out
 
 
+# A face pack's grid: every mood's face, scaled like the e-ink frame, on white
+# cells labelled with the mood, six to a row on a dark page.
+GRID_COLS = 6
+GRID_CELL = (315, 162)
+GRID_GAP = 12
+GRID_LABEL = 46
+GRID_MARGIN = 40
+GRID_BG = (22, 24, 28)
+GRID_INK = (210, 214, 220)
+
+
+def _grid_font(size=22):
+    from PIL import ImageFont
+
+    for name in ("DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def frame_face_pack(faces):
+    """``faces`` (``[(mood, 1-bit image)]``) as one labelled grid."""
+    from PIL import ImageDraw
+
+    cw, ch = GRID_CELL
+    rows = (len(faces) + GRID_COLS - 1) // GRID_COLS
+    width = 2 * GRID_MARGIN + GRID_COLS * cw + (GRID_COLS - 1) * GRID_GAP
+    height = 2 * GRID_MARGIN + rows * (ch + GRID_LABEL) + (rows - 1) * GRID_GAP
+    out = Image.new("RGB", (width, height), GRID_BG)
+    draw = ImageDraw.Draw(out)
+    font = _grid_font()
+    for i, (mood, face) in enumerate(faces):
+        x = GRID_MARGIN + (i % GRID_COLS) * (cw + GRID_GAP)
+        y = GRID_MARGIN + (i // GRID_COLS) * (ch + GRID_LABEL + GRID_GAP)
+        cell = Image.new("RGB", GRID_CELL, (255, 255, 255))
+        big = face.convert("RGB").resize((face.width * EINK_SCALE, face.height * EINK_SCALE),
+                                         Image.NEAREST)
+        cell.paste(big, ((cw - big.width) // 2, (ch - big.height) // 2))
+        out.paste(cell, (x, y))
+        tw = draw.textlength(mood, font=font)
+        draw.text((x + (cw - tw) / 2, y + ch + 10), mood, fill=GRID_INK, font=font)
+    return out
+
+
 def _scroll_to_text(page, text, lift=24):
     """Scroll so the first element containing ``text`` sits ``lift`` pt below
     the top (more to show the card heading above a row)."""
@@ -123,13 +169,16 @@ def capture(demo, base_url, figures, out_dir, browser="webkit"):
     os.makedirs(out_dir, exist_ok=True)
     results = {}
     for fig in figures:
-        if fig.get("source") == "eink":
-            img = frame_eink(demo.eink_image(fig.get("eink_options")))
+        if fig.get("source") in ("eink", "face-pack"):
+            if fig["source"] == "eink":
+                img = frame_eink(demo.eink_image(fig.get("eink_options")))
+            else:
+                img = frame_face_pack(demo.face_pack_faces(fig["pack"]))
             path = os.path.join(out_dir, fig["key"] + ".png")
             img.save(path, optimize=True)
             results[fig["key"]] = (path, img.width, img.height)
 
-    phone = [f for f in figures if f.get("source") != "eink"]
+    phone = [f for f in figures if f.get("source") not in ("eink", "face-pack")]
     if not phone:
         return results
     with sync_playwright() as pw:
@@ -150,7 +199,7 @@ def capture(demo, base_url, figures, out_dir, browser="webkit"):
             page = context.new_page()
             _sign_in(page, base_url)
             for fig in phone:
-                demo.set_update_available(fig.get("scenario") == "update-available")
+                demo.set_scenario(fig.get("scenario"))
                 resp = page.goto(base_url + fig["path"], wait_until="networkidle")
                 if resp is None or resp.status != 200:
                     raise RuntimeError("the demo answered %s for %s (figure %s)" % (
@@ -167,7 +216,7 @@ def capture(demo, base_url, figures, out_dir, browser="webkit"):
                 results[fig["key"]] = (path, img.width, img.height)
         finally:
             instance.close()
-            demo.set_update_available(False)
+            demo.set_scenario(None)
     return results
 
 

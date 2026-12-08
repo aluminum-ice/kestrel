@@ -1,0 +1,18 @@
+[Unit]
+Description=kestrel settings import from the boot partition
+# Bring the settings back before anything reads them, so the daemon, capture
+# and the agent start with them on the same boot. After the other seeds that
+# write config.toml (the whitelist) or bring a model back (the agent's), so a
+# learned policy finds its model.
+After=local-fs.target kestrel-capture-whitelist-provision.service kestrel-agent-provision.service
+Before=kestrel-daemon.service kestrel-capture.service kestrel-agent.service
+# Runs only when a staged settings file is present; the import moves it off the
+# boot partition first.
+ConditionPathExists=/boot/firmware/kestrel-settings.toml
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/kestrel/settings-provision
+
+[Install]
+WantedBy=multi-user.target

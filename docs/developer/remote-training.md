@@ -474,7 +474,7 @@ Remote training ships **off**. To turn it on, from a terminal on the device:
    ```
 
    (You can also set `algorithms` later on the plugin's settings page in the web
-   UI, or with `kestrel plugins set remote-train --set algorithms=...`.)
+   UI, or with `sudo kestrel plugins enable remote-train --set algorithms=...`.)
 
 2. **Install the device key on the host** — asks the host password once, stores
    nothing (it runs `ssh-copy-id`, reusing the device's own key):

@@ -110,8 +110,73 @@ plugins that send data off the device stay off on the new image until you turn
 them on and acknowledge again. It also leaves out your Wi-Fi networks, your
 captures and models (`kestrel backup restore` brings those back), the SSH keys
 for `backup` and `remote-train`, the dashboard's HTTPS certificate,
-`/etc/default/kestrel`, face packs and your own plugins. A later release reads
-the file back on the new image.
+`/etc/default/kestrel`, face packs and your own plugins.
+
+### Bringing your settings back
+
+There are three ways to read the file back on the new image. Each checks every
+setting the way the device's own pages do, says what it set and what it left
+out (and why), and writes `config.toml` all at once or not at all.
+
+- **On the boot partition, before first boot.** Copy the file to the card's
+  boot partition as `kestrel-settings.toml`; see
+  [Preparing the card](boot-partition-provisioning.md#restore-settings--kestrel-settingstoml).
+- **From the terminal:** `sudo kestrel settings import kestrel-settings.toml`.
+  It lists what it will set and leave out, then asks before writing anything.
+  `--dry-run` only lists; `--yes` skips the last question (but never answers
+  the two below for you).
+- **On the dashboard:** **Advanced settings**, then **Import settings** at the
+  bottom. Choose the file and tap **Preview** to see what it changes, then
+  **Apply** (within ten minutes). The upload works only over HTTPS or on the
+  device itself, because the file can hold secrets, and the preview never shows
+  a secret's value. See [the web dashboard](web-dashboard.md#importing-settings).
+
+What each way can set:
+
+| In the file | Boot partition | Terminal | Dashboard |
+| --- | --- | --- | --- |
+| The settings on the Settings page, plugin options and their secrets | yes | yes | yes |
+| Capture whitelist | added to what's there | added to what's there | added to what's there |
+| Terminal-only plugin options (such as `face_pack`, `beta`, the timeouts) and lists such as `capture.angryoxide.extra_args` | yes | yes | no: listed with the command |
+| The dashboard login (`[web]` `auth`, `username`, `password`, `token`, ports, HTTPS) | yes, all together | yes, all together | no |
+| Turning HTTPS off | no | after a question | no |
+| A private update source (`updates` `host`, `repo`, `token`) | no | after a question | no |
+| The agent's algorithm and policy | yes | yes | no: the Agent page |
+| The agent's model path | no | no | no |
+
+Notes:
+
+- **The dashboard login comes back whole or not at all**, so an import can't
+  leave you with half a login. A `system` login must name an account that
+  exists on the new image; a `basic` login needs its password in the file.
+- **Turning the daemon or the dashboard off** from a file is never done; it is
+  reported instead.
+- **A plugin that isn't installed** on the new image is skipped and reported.
+  Reinstall your own plugin's file, then import again from the terminal.
+- **A file can be read back** on the release that wrote it or a later one,
+  from 1.0.14 on.
+
+### Turning things back on
+
+Nothing that transmits or sends data comes back on by itself. If capture, the
+learning agent or a plugin that sends data off the device (wpa-sec, WiGLE,
+census, ntfy, Telegram, updates, backup, remote training) was on, the import
+leaves it off and lists it.
+
+- **On the dashboard**, a **Settings imported** card lists them, each ticked to
+  turn back on; untick any you want left off. Turning capture or such a plugin
+  back on asks for the authorized-use confirmation, which is never ticked for
+  you. An item that can't come on yet stays listed with the reason (a plugin
+  whose API key you still need to enter, say). **Not now** hides the card.
+- **From the terminal**, `sudo kestrel settings finish` does the same, and asks
+  you to type `yes` for the confirmation. `--only capture,wpa-sec` limits it.
+- **The learned policy** comes back once the agent has a model again
+  (`sudo kestrel backup restore`, or `sudo kestrel agent import FILE --algorithm A`).
+- **`backup` and `remote-train`** need their SSH key set up again first
+  (`sudo kestrel backup setup`, `sudo kestrel remote-train setup`).
+
+`sudo kestrel settings status` shows what the last import set, what it left
+out and why, and what's still off.
 
 ## The steps an upgrade goes through
 

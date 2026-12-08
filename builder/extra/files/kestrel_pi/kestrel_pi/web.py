@@ -39,12 +39,13 @@ import threading
 import time
 from urllib.parse import quote, urlencode
 
-from . import config_catalog
+from . import config_catalog, settingsimport
 from .applyclient import APPLY_SOCKET, apply_change
 from .connectivity import MANAGEMENT_INTERFACES
 from .geo import fmt_coord
 from .plugins import PluginPage, PluginRedirect
 from .webtls import COOKIE_NAME, LoginThrottle, SessionSigner
+from .webtls import state_dir as web_state_dir
 
 log = logging.getLogger(__name__)
 
@@ -651,7 +652,20 @@ def create_app(daemon):
             # For the in-place update flow's "back up first" option (the backup
             # plugin gates its own row buttons via webhook_actions).
             "backup_ready": _backup_ready(daemon),
+            # A settings file can hold secrets, so it's uploaded only over
+            # HTTPS or on the device itself.
+            "secure": bool(request.is_secure or is_loopback(request.remote_addr)),
+            # The latest settings import's "Turn these back on" card, if any.
+            "import_card": _import_card(),
         }
+
+    def _import_card():
+        try:
+            return settingsimport.card(settingsimport.read_report(),
+                                       daemon._fresh_config(), web_state_dir())
+        except Exception as exc:  # noqa: BLE001 - never break the dashboard over it
+            log.warning("web: settings import card: %r", exc)
+            return None
 
     def html(body, status=200):
         return Response(body, status=status, mimetype="text/html")
@@ -913,6 +927,10 @@ def create_app(daemon):
         if request.path == "/recovered/import":
             return redirect("/networks?" + urlencode(
                 {"err": "That file is too large to import."}), 303)
+        if request.path == "/settings/import":
+            return html(_render_settings(daemon._fresh_config(), control(), error=True,
+                                         message="That file is too large to be a "
+                                         "settings file."), 413)
         return Response("request too large", 413)
 
     @app.post("/recovered/import")
@@ -1014,6 +1032,120 @@ def create_app(daemon):
         return html(_render_settings(daemon._fresh_config(), ctl,
                                      message=reply.get("error") or "not applied",
                                      error=True), 400)
+
+    # Settings import from the dashboard: Preview parses the upload and asks
+    # root for the plan (a dry run); the parsed file waits in memory under a
+    # one-time id for Apply, so the page never carries a secret back. Root plans
+    # again from scratch on Apply and trusts nothing checked here.
+    previews = settingsimport.PreviewStore()
+
+    def _import_owner():
+        sess = g.get("kestrel_session")
+        if sess:
+            return ("session", sess[0], sess[1])
+        presented = "%s\0%s" % (request.headers.get("Authorization", ""),
+                                request.args.get("token") or "")
+        return ("auth", hmac.new(csrf_token.encode(), presented.encode(),
+                                 "sha256").hexdigest())
+
+    def _import_gate(ctl):
+        """None when an import request may go on, else the page to answer."""
+        if not ctl["ready"]:
+            return html(_render_settings(daemon._fresh_config(), ctl,
+                                         message=CONTROLS_OFF, error=True), 403)
+        if not ctl["secure"]:
+            return html(_render_settings(
+                daemon._fresh_config(), ctl, error=True,
+                message="A settings file can hold passwords and keys, so it is "
+                        "uploaded only over HTTPS. Open the dashboard's https:// "
+                        "address and try again."), 403)
+        if not _same(request.form.get("csrf") or "", csrf_token):
+            return html(_render_settings(
+                daemon._fresh_config(), ctl, error=True,
+                message="This page is out of date (the daemon restarted). "
+                        "It has been reloaded; upload the file again."), 400)
+        return None
+
+    @app.post("/settings/import")
+    def settings_import_preview():  # noqa: ANN202
+        ctl = control()
+        refused = _import_gate(ctl)
+        if refused is not None:
+            return refused
+        upload = request.files.get("settings")
+        if upload is None or not upload.filename:
+            return html(_render_settings(daemon._fresh_config(), ctl, error=True,
+                                         message="No file selected."), 400)
+        try:
+            data = settingsimport.parse_upload(upload.read(MAX_BODY + 1))
+        except settingsimport.UploadError as exc:
+            return html(_render_settings(daemon._fresh_config(), ctl, error=True,
+                                         message="Not imported: %s." % exc), 400)
+        reply = apply_change({"target": "settings-import", "data": data,
+                              "dry_run": True})
+        if not reply.get("ok"):
+            log.info("web: settings import preview refused: %s", reply.get("error"))
+            return html(_render_settings(daemon._fresh_config(), ctl, error=True,
+                                         message=reply.get("error") or "not imported"),
+                        400)
+        pid = previews.put(_import_owner(), data)
+        return html(_render_settings_import_preview(reply.get("plan") or {}, pid, ctl))
+
+    @app.post("/settings/import/apply")
+    def settings_import_apply():  # noqa: ANN202
+        ctl = control()
+        refused = _import_gate(ctl)
+        if refused is not None:
+            return refused
+        data = previews.take(request.form.get("preview") or "", _import_owner())
+        if data is None:
+            return html(_render_settings(
+                daemon._fresh_config(), ctl, error=True,
+                message="That preview has expired (they last ten minutes, once). "
+                        "Upload the file again."), 400)
+        reply = apply_change({"target": "settings-import", "data": data,
+                              "dry_run": False})
+        if not reply.get("ok"):
+            log.info("web: settings import refused: %s", reply.get("error"))
+            return html(_render_settings(daemon._fresh_config(), ctl, error=True,
+                                         message=reply.get("error") or "not imported"),
+                        400)
+        return html(_render_settings_imported(reply, ctl, daemon.status().get("started")))
+
+    @app.post("/settings/import/finish")
+    def settings_import_finish():  # noqa: ANN202
+        # The "Turn these back on" card. Dismissing is the daemon's own note;
+        # turning items on is one root call that checks each item as its own
+        # page does, and records the acknowledgment only when its box was ticked.
+        ctl = control()
+        status = daemon.status()
+        if not ctl["ready"]:
+            return html(_render_status(status, ctl, message=CONTROLS_OFF, error=True,
+                                       addresses=management_addresses(),
+                                       refresh=refresh_seconds(web_cfg)), 403)
+        if not _same(request.form.get("csrf") or "", csrf_token):
+            return html(_render_status(
+                status, ctl, error=True, addresses=management_addresses(),
+                refresh=refresh_seconds(web_cfg),
+                message="This page is out of date (the daemon restarted). "
+                        "It has been reloaded; try again."), 400)
+        if request.form.get("action") == "dismiss":
+            try:
+                settingsimport.dismiss(web_state_dir(), request.form.get("id") or "")
+            except OSError as exc:
+                log.warning("web: couldn't note the dismissed import card: %s", exc)
+            return redirect(_url("/", ctl), 303)
+        change = {"target": "settings-finish", "items": request.form.getlist("item")}
+        if request.form.get("ack") == "yes":
+            change["ack"] = True
+        reply = apply_change(change)
+        if not reply.get("ok"):
+            log.info("web: settings finish refused: %s", reply.get("error"))
+            return html(_render_status(status, ctl, error=True,
+                                       addresses=management_addresses(),
+                                       refresh=refresh_seconds(web_cfg),
+                                       message=reply.get("error") or "not applied"), 400)
+        return html(_render_settings_finished(reply, ctl, status.get("started")))
 
     @app.get("/whitelist")
     def whitelist_page():  # noqa: ANN202
@@ -3062,7 +3194,7 @@ def _render_status(status, control=None, message=None, error=False, addresses=No
 
     return _page(
         "Kestrel",
-        "<h1>Kestrel</h1>" + tagline + banner
+        "<h1>Kestrel</h1>" + tagline + banner + _render_import_card(control)
         + '<div class="card">' + net_row + cap_row + "</div>"
         + _render_environment(status.get("environment"))
         + updates
@@ -4225,7 +4357,8 @@ def _render_settings(cfg, control=None, message=None, error=False):
         for s in config_catalog.SECTIONS)
     parts.append('<p class="hint">' + toc
                  + ' &middot; <a href="#plugins">Plugins</a>'
-                 ' &middot; <a href="#network">Network file</a></p>')
+                 ' &middot; <a href="#network">Network file</a>'
+                 ' &middot; <a href="#import">Import settings</a></p>')
     for section in config_catalog.SECTIONS:
         parts.append('<h2 id="' + _esc(section["anchor"]) + '">'
                      + _esc(section["title"]) + "</h2>")
@@ -4258,9 +4391,212 @@ def _render_settings(cfg, control=None, message=None, error=False):
                  '<span class="smeta">' + _esc(", ".join(note["keys"])) + "</span></div>"
                  '<div class="hint">' + _esc(note["why"]) + "</div>"
                  '<div class="hint">' + _esc(note["cli"]) + "</div></div>")
+    parts.append(_settings_import_section(control, ready))
     parts.append('<p class="advlink"><a href="' + _esc(_url("/", control))
                  + '">&larr; Back to dashboard</a></p>')
     return _page("Settings - Kestrel", "".join(parts))
+
+
+def _settings_import_section(control, ready):
+    """The Settings page's Import section: a file made by `kestrel settings
+    export`, previewed before anything is written."""
+    out = ['<h2 id="import">Import settings</h2>'
+           '<p class="hint">Bring back settings saved with <code>sudo kestrel '
+           "settings export</code>, on this device or another. You see what the "
+           "file changes before anything is written. Capture, the learning agent "
+           "and plugins that send data stay off until you turn them back on.</p>"]
+    if not ready:
+        out.append('<p class="hint">Turn web auth on to import here, or use '
+                   "<code>sudo kestrel settings import FILE</code>.</p>")
+        return "".join(out)
+    if not (control or {}).get("secure"):
+        out.append('<p class="notice">A settings file can hold passwords and keys, '
+                   "so it is uploaded only over HTTPS. Open the dashboard&#39;s "
+                   "https:// address to import here.</p>")
+        return "".join(out)
+    out.append('<form method="post" enctype="multipart/form-data" action="'
+               + _esc(_url("/settings/import", control)) + '" class="card pad">'
+               + _csrf_field(control)
+               + '<label for="settings-file">Settings file (kestrel-settings.toml)'
+               '</label><input id="settings-file" type="file" name="settings" '
+               'accept=".toml,text/plain" required>'
+               '<button type="submit">Preview</button></form>')
+    return "".join(out)
+
+
+def _render_import_plan(plan):
+    """The import plan as lists: what's set (a secret only as "set"), what's
+    left out and why, what was on, and what to re-enter."""
+    out = []
+    apply = plan.get("apply") or []
+    added = plan.get("whitelist_added") or 0
+    if apply or added:
+        rows = []
+        if added:
+            rows.append("<li>Capture whitelist: add %d entr%s</li>"
+                        % (int(added), "y" if int(added) == 1 else "ies"))
+        for item in apply:
+            shown = ("set (not shown)" if item.get("secret")
+                     else str(item.get("show") or ""))
+            rows.append("<li><code>" + _esc(item.get("name")) + "</code> = "
+                        + _esc(shown) + "</li>")
+        out.append("<h2>Will be set</h2><ul>" + "".join(rows) + "</ul>")
+    else:
+        out.append('<p class="msg">Nothing in the file differs from this '
+                   "device&#39;s settings.</p>")
+    skip = plan.get("skip") or []
+    if skip:
+        rows = []
+        for item in skip:
+            cmd = item.get("command") or ""
+            rows.append("<li><code>" + _esc(item.get("name")) + "</code>: "
+                        + _esc(item.get("reason"))
+                        + ((" <code>" + _esc(cmd) + "</code>") if cmd else "") + "</li>")
+        out.append("<h2>Left out</h2><ul>" + "".join(rows) + "</ul>")
+    was_on = plan.get("was_on") or []
+    if was_on:
+        rows = "".join("<li>" + _esc(settingsimport.label(w.get("item") or ""))
+                       + ((' <span class="hint">' + _esc(w["hint"]) + "</span>")
+                          if w.get("hint") else "") + "</li>" for w in was_on)
+        out.append("<h2>On before, still off</h2>"
+                   '<p class="hint">These don&#39;t come back on by themselves. '
+                   "After the import, the dashboard lists them to turn back on, "
+                   "with the authorized-use confirmation where it&#39;s needed."
+                   "</p><ul>" + rows + "</ul>")
+    reenter = plan.get("reenter") or []
+    if reenter:
+        out.append("<h2>Enter again</h2>"
+                   '<p class="hint">The file was saved without these secrets; '
+                   "set them on the plugin&#39;s page.</p><ul>"
+                   + "".join("<li><code>" + _esc(n) + "</code></li>" for n in reenter)
+                   + "</ul>")
+    return "".join(out)
+
+
+def _render_settings_import_preview(plan, preview_id, control):
+    """What an uploaded settings file would change, with Apply and Cancel. The
+    page carries only the preview's one-time id, never the file."""
+    source = plan.get("from_version") or ""
+    has_work = bool(plan.get("apply") or plan.get("whitelist_added")
+                    or plan.get("was_on"))
+    body = ['<p><a href="' + _esc(_url("/settings", control))
+            + '">&larr; Settings</a></p><h1>Import settings</h1>']
+    if source:
+        body.append('<p class="hint">Saved by Kestrel ' + _esc(source) + ".</p>")
+    body.append(_render_import_plan(plan))
+    if has_work:
+        body.append('<form method="post" action="'
+                    + _esc(_url("/settings/import/apply", control)) + '">'
+                    + _csrf_field(control)
+                    + '<input type="hidden" name="preview" value="' + _esc(preview_id) + '">'
+                    '<button type="submit">Apply</button> <a href="'
+                    + _esc(_url("/settings", control)) + '">Cancel</a></form>'
+                    '<p class="hint">This preview is good for ten minutes. The '
+                    "dashboard restarts to apply the settings.</p>")
+    else:
+        body.append('<p><a href="' + _esc(_url("/settings", control))
+                    + '">Back to settings</a></p>')
+    return _page("Import settings - Kestrel", "".join(body))
+
+
+def _render_settings_imported(reply, control, started):
+    """After an import: what was set, then (when anything changed) wait out the
+    daemon restart and return to the dashboard, where the card lists what to
+    turn back on."""
+    plan = reply.get("plan") or {}
+    body = ["<h1>Settings imported</h1>", _render_import_plan(plan)]
+    target = _url("/", control)
+    if reply.get("changed"):
+        body.append('<p id="wait">Restarting the dashboard to apply them; this page '
+                    "returns to the dashboard when it is back.</p>")
+        body.append(_reconnect_script(
+            target, _url("/status.json", control), started,
+            giveup="The dashboard has not come back yet; check "
+                   "journalctl -u kestrel-daemon."))
+    body.append('<p><a href="' + _esc(target) + '">Dashboard</a></p>')
+    return _page("Import settings - Kestrel", "".join(body))
+
+
+def _render_settings_finished(reply, control, started):
+    """After the card's "Turn them back on": each item, on or why not."""
+    rows = []
+    for item in reply.get("results") or []:
+        name = settingsimport.label(str(item.get("item") or ""))
+        if item.get("ok"):
+            rows.append('<li><span class="dot ok"></span> ' + _esc(name) + ": on</li>")
+        else:
+            why = ("tick the authorized-use confirmation to turn it on"
+                   if item.get("need_ack") else str(item.get("error") or "not on"))
+            rows.append('<li><span class="dot no"></span> ' + _esc(name)
+                        + ": not on: " + _esc(why) + "</li>")
+    target = _url("/", control)
+    body = ["<h1>Turn these back on</h1>",
+            ("<ul>" + "".join(rows) + "</ul>") if rows else
+            '<p class="msg">Nothing was left to turn on.</p>']
+    if reply.get("restart"):
+        body.append('<p id="wait">Restarting the dashboard for the plugins; this '
+                    "page returns to the dashboard when it is back.</p>")
+        body.append(_reconnect_script(
+            target, _url("/status.json", control), started,
+            giveup="The dashboard has not come back yet; check "
+                   "journalctl -u kestrel-daemon."))
+    body.append('<p><a href="' + _esc(target) + '">Dashboard</a></p>')
+    return _page("Turn these back on - Kestrel", "".join(body))
+
+
+def _render_import_card(control):
+    """The dashboard card after a settings import: what was on before and is
+    still off, each ticked to turn back on (the operator can untick any), and
+    the authorized-use confirmation, never ticked, while this image has none.
+    Or, while a refused boot-partition file is kept, how to retry or discard it."""
+    card = (control or {}).get("import_card")
+    if not card:
+        return ""
+    if card.get("kind") == "refused":
+        return ('<div class="card pad"><div class="scol"><span class="skey">'
+                "Settings import</span><span class=\"sval\">The settings file on "
+                "the boot partition wasn&#39;t imported</span></div>"
+                '<div class="hint">' + _esc(card.get("reason")) + "</div>"
+                '<div class="hint">It is kept on the device. Fix it and run '
+                "<code>sudo kestrel settings import --retry</code>, or delete it "
+                "with <code>sudo kestrel settings import --discard</code>.</div></div>")
+    items = card.get("items") or []
+    ready = bool(control.get("ready"))
+    head = ('<div class="scol"><span class="skey">Settings imported</span>'
+            '<span class="sval">These were on before. Turn them back on?</span></div>')
+    if not ready:
+        rows = "".join("<li>" + _esc(i["label"]) + "</li>" for i in items)
+        return ('<div class="card pad">' + head + "<ul>" + rows + "</ul>"
+                '<div class="hint">Turn them on with <code>sudo kestrel settings '
+                "finish</code>.</div></div>")
+    rows = []
+    for i in items:
+        rows.append('<label class="check"><input type="checkbox" name="item" value="'
+                    + _esc(i["item"]) + '" checked> ' + _esc(i["label"]) + "</label>"
+                    + (('<div class="hint">' + _esc(i["hint"]) + "</div>")
+                       if i.get("hint") else ""))
+    ack = ""
+    gated = [i["item"] for i in items
+             if i["item"] == "capture" or i["item"].startswith("plugin:")]
+    if gated and not control.get("acked"):
+        texts, claims = [], []
+        if "capture" in gated:
+            texts.append(CAPTURE_ACK_TEXT)
+            claims.append("to test the networks in range")
+        if any(g.startswith("plugin:") for g in gated):
+            texts.append(NETWORK_ACK_TEXT)
+            claims.append("to collect and share this data")
+        ack = ('<div class="ack">' + "".join("<p>" + _esc(t) + "</p>" for t in texts)
+               + '<label class="check"><input type="checkbox" name="ack" value="yes"> '
+               "I am authorized " + _esc(", and ".join(claims)) + ".</label></div>")
+    return ('<form method="post" class="card pad" action="'
+            + _esc(_url("/settings/import/finish", control)) + '">' + head
+            + _csrf_field(control)
+            + '<input type="hidden" name="id" value="' + _esc(card.get("id")) + '">'
+            + "".join(rows) + ack
+            + '<button type="submit" name="action" value="on">Turn them back on</button> '
+            '<button type="submit" name="action" value="dismiss" class="secondary">'
+            "Not now</button></form>")
 
 
 # A daemon restart (a settings save) can take the bounded plugin unload (25s)

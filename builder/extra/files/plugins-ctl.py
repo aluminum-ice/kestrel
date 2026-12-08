@@ -28,6 +28,13 @@ Usage:
                                        the settings changed from the shipped
                                        defaults, as a settings file on stdout
                                        (secrets left out unless asked for)
+  plugins-ctl import-settings FILE [--dry-run] [--yes]
+  plugins-ctl import-settings --retry | --discard | --status | --pending
+  plugins-ctl import-settings --boot [FILE]
+                                       a settings file back into config.toml
+                                       (the terminal import, the kept boot
+                                       file, the last report, and the boot
+                                       partition's file at start-up)
 
 `apply` and `checkauth` run as root (kestrel-plugins-apply@.service and
 kestrel-web-auth@.service, one instance per connection on sockets only
@@ -43,6 +50,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -1122,6 +1130,10 @@ def apply_change(change):
         return apply_backup(change, config)
     if change.get("target") == "remote-train":
         return apply_remote_train(change, config)
+    if change.get("target") == "settings-import":
+        return apply_settings_import(change, config)
+    if change.get("target") == "settings-finish":
+        return apply_settings_finish(change, config)
     name = change.get("plugin")
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         return {"ok": False, "error": "bad plugin name"}
@@ -1498,6 +1510,9 @@ def cmd_apply():
         run_backup_restore()
     if reply.get("backup_now"):
         run_backup_now()
+    if reply.get("settings_changed"):
+        restart_after_import(reply["settings_changed"], daemon=False)
+        restart_daemon()
     # A refused change is an answer, not a failure (as in cmd_checkauth): a
     # non-zero exit would leave a "failed" kestrel-plugins-apply@ instance.
     return 0
@@ -1749,6 +1764,1100 @@ def cmd_export_settings(args):
     return 0
 
 
+# -- import-settings: a settings file back into config.toml -------------------
+# The other half of the export: `sudo kestrel settings import FILE`, and the
+# boot partition's kestrel-settings.toml (settings-provision, run once at boot
+# before the daemon, capture and the agent). Both act as root, like any `sudo
+# kestrel` command; the dashboard's upload (the "web" channel) may set only
+# what its own pages can. One validator serves every channel:
+#   - only what the channel may set is written; anything else is skipped and
+#     reported, never approximated;
+#   - nothing gated switches on: capture, the agent and every `network`
+#     plugin stay off, the acknowledgment is never written, and what was on
+#     is listed for the person to turn back on (`kestrel settings finish`);
+#   - the whitelist only grows (a union);
+#   - the [web] login and listeners are taken all or nothing, so an import
+#     can't lock anyone out;
+#   - the whole new config is built on a copy and written at once, or not at
+#     all.
+# Reports and logs name settings, never their values.
+IMPORT_DIR = os.environ.get("PWN_SETTINGS_IMPORT_DIR",
+                            "/var/lib/kestrel/settings-import")
+BOOT_SETTINGS = os.environ.get("PWN_BOOT_SETTINGS",
+                               "/boot/firmware/kestrel-settings.toml")
+AGENT_DIR = os.environ.get("PWN_AGENT_DIR", "/var/lib/kestrel/agent")
+SYSTEMCTL = os.environ.get("PWN_SYSTEMCTL", "systemctl")
+CAPTURE_SERVICE = "kestrel-capture.service"
+AGENT_SERVICE = "kestrel-agent.service"
+# The first release whose `kestrel settings export` wrote this format.
+FIRST_EXPORT_VERSION = "1.0.14-beta.9"
+IMPORT_CHANNELS = ("boot", "terminal", "web")
+# Keys moved after 1.0.14: (old table, old key) -> (new table, new key). Each
+# rename adds a line here and a test.
+SETTINGS_RENAMES = {}
+# Core settings outside CONFIG_SETTABLE that only a root channel (the boot file
+# or the terminal) may import, each checked like CONFIG_SETTABLE's.
+TERMINAL_SETTABLE = {
+    "capture.angryoxide.extra_args": {"type": "strlist", "maxitems": 32, "maxlen": 256},
+    "capture.environment.thresholds": {"type": "intlist", "min": 0, "length": 4,
+                                       "ascending": True},
+    "agent.use_gps": {"type": "bool"},
+    "agent.promotion_margin": {"type": "float", "min": 0},
+    "agent.promotion_min_z": {"type": "float", "min": 0, "max": 5},
+    "agent.promotion_max_stale_episodes": {"type": "int", "min": 0},
+    "agent.explore_rate": {"type": "float", "min": 0, "max": 0.25},
+    "agent.explore_windows": {"type": "int", "min": 1, "max": 4},
+    "agent.fresh_every": {"type": "int", "min": 0, "max": 50},
+    "agent.stuck_contests": {"type": "int", "min": 0, "max": 20},
+    "agent.fresh_timesteps": {"type": "int", "min": 0, "max": 30000},
+    "agent.action.postures": {"type": "strlist", "maxitems": 4, "choices": [
+        "sweep-band", "lock-subset", "pin-channel", "autohunt"]},
+    "agent.action.dwell_buckets": {"type": "intlist", "min": 1, "maxitems": 16},
+    "agent.action.transmit_modes": {"type": "strlist", "maxitems": 2,
+                                    "choices": ["active", "passive"]},
+    "daemon.hook_stuck_seconds": {"type": "int", "min": 0},
+    "web.webhook_timeout_seconds": {"type": "int", "min": 0},
+}
+# The dashboard's login and listeners: imported as one group (root channels
+# only), so a half-carried login can't lock the operator out.
+WEB_GROUP = ("auth", "username", "password", "token", "bind", "port", "tls",
+             "tls_port")
+WEB_AUTH_MODES = ("system", "basic", "token", "none")
+# An explicit address could put the dashboard on the capture adapter, and
+# loopback would take it off the phone, so only the management default comes
+# back from a file.
+WEB_IMPORT_BINDS = ("management", "mgmt")
+# The updates plugin's source decides where root fetches code from, so even the
+# boot file leaves a non-default one to a person at the terminal.
+UPDATE_SOURCE = ("host", "repo", "token")
+SETUP_HINTS = {
+    "backup": "set up its SSH key first: sudo kestrel backup setup",
+    "remote-train": "set up its SSH key first: sudo kestrel remote-train setup",
+}
+_SECRET_NAME_RE = re.compile(r"(web\.(password|token)|plugins\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
+_VERSION_PARTS_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?")
+
+
+class ImportRefused(Exception):
+    """The file can't be imported at all; config.toml is left as it was."""
+
+
+def version_key(version):
+    """A sortable key for ``X.Y.Z`` or ``X.Y.Z-beta.N`` (a beta sorts before
+    its release), or None for anything else."""
+    match = _VERSION_PARTS_RE.fullmatch(version) if isinstance(version, str) else None
+    if not match:
+        return None
+    major, minor, patch, beta = match.groups()
+    return (int(major), int(minor), int(patch), 0 if beta else 1, int(beta or 0))
+
+
+def check_settings_header(data):
+    """The settings file's header, checked; raises ImportRefused."""
+    header = data.get(SETTINGS_HEADER)
+    if not isinstance(header, dict):
+        raise ImportRefused("this isn't a settings file: make one with `sudo kestrel "
+                            "settings export` on %s or later" % FIRST_EXPORT_VERSION)
+    fmt = header.get("format")
+    if type(fmt) is not int or fmt != SETTINGS_FORMAT:
+        raise ImportRefused("its format isn't one this release reads (%d)"
+                            % SETTINGS_FORMAT)
+    from_version = header.get("from_version")
+    key = version_key(from_version)
+    if key is None:
+        raise ImportRefused("it doesn't say which release exported it")
+    if key < version_key(FIRST_EXPORT_VERSION):
+        raise ImportRefused("it's from %s, before settings files existed (%s)"
+                            % (from_version, FIRST_EXPORT_VERSION))
+    here = device_version()
+    here_key = version_key(here)
+    if here_key is not None and key > here_key:
+        raise ImportRefused("it's from %s, newer than this device (%s): update this "
+                            "device first" % (from_version, here))
+    left_out = header.get("secrets_left_out", [])
+    if not isinstance(left_out, list):
+        left_out = []
+    return {"from_version": from_version,
+            "secrets_left_out": [n for n in left_out if isinstance(n, str)
+                                 and _SECRET_NAME_RE.fullmatch(n)]}
+
+
+def _list_literal(spec, value):
+    if not isinstance(value, list):
+        raise ValueError("must be a list")
+    if "length" in spec and len(value) != spec["length"]:
+        raise ValueError("must have %d entries" % spec["length"])
+    if len(value) > spec.get("maxitems", 64):
+        raise ValueError("has too many entries")
+    cs = config_set_module()
+    if spec["type"] == "strlist":
+        out = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("must be a list of text")
+            if len(item) > spec.get("maxlen", MAX_STRING):
+                raise ValueError("has an entry that is too long")
+            if spec.get("choices") and item not in spec["choices"]:
+                raise ValueError("entries must be from: %s" % ", ".join(spec["choices"]))
+            try:
+                out.append(cs.toml_string(item))
+            except cs.ConfigSetError:
+                raise ValueError("has an entry with control characters") from None
+        return "[" + ", ".join(out) + "]"
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError("must be a list of whole numbers")
+        if "min" in spec and item < spec["min"]:
+            raise ValueError("entries must be at least %d" % spec["min"])
+    if spec.get("ascending") and any(a >= b for a, b in zip(value, value[1:])):
+        raise ValueError("entries must go up")
+    return "[" + ", ".join(str(item) for item in value) + "]"
+
+
+def _import_literal(spec, value):
+    if spec["type"] in ("strlist", "intlist"):
+        return _list_literal(spec, value)
+    return _config_literal(spec, value)
+
+
+def _dict_items(opt, value):
+    """A dict option (a sub-table such as eink's ``voices``) as (key, literal)
+    pairs: bare keys, each value text or a list of text."""
+    if not isinstance(value, dict):
+        raise ValueError("%s must be a table" % opt)
+    if len(value) > 64:
+        raise ValueError("%s has too many entries" % opt)
+    items = []
+    for key, item in value.items():
+        if not _BARE_KEY_RE.fullmatch(key):
+            raise ValueError("%s has a key that isn't a plain name" % opt)
+        try:
+            if isinstance(item, str):
+                literal = _list_literal({"type": "strlist"}, [item])[1:-1]
+            else:
+                literal = _list_literal({"type": "strlist", "maxitems": 32}, item)
+        except ValueError as exc:
+            raise ValueError("%s %s" % (opt, exc)) from None
+        items.append((key, literal))
+    return items
+
+
+def _model_slug(algorithm):
+    # Mirrors kestrel_pi.agent.model_slug, which root can't import.
+    text = (algorithm or "").strip().lower()
+    slug = "".join(ch if (ch.isalnum() or ch == "-") else "-" for ch in text)
+    return slug.strip("-") or "default"
+
+
+def has_agent_model(algorithm):
+    """True if a trained model is there for ``algorithm`` (its own file, or a
+    legacy model.zip). Only looks; the agent reads the model itself."""
+    return (os.path.isfile(os.path.join(AGENT_DIR, "model-%s.zip" % _model_slug(algorithm)))
+            or os.path.isfile(os.path.join(AGENT_DIR, "model.zip")))
+
+
+def _display(value):
+    try:
+        return _toml_render(value)
+    except ExportError:
+        return "?"
+
+
+class _Plan:
+    def __init__(self, channel, header):
+        self.channel = channel
+        self.from_version = header["from_version"]
+        self.secrets_left_out = header["secrets_left_out"]
+        self.apply = []        # {"name", "secret", "show"}
+        self.skip = []         # {"name", "reason", "command"}
+        self.was_on = []       # {"item", "hint"}
+        self.reenter = []      # setting names
+        self.confirm = []      # {"kind", "detail"}: questions the terminal asks
+        self.writes = []       # (table, key, literal)
+        self.whitelist = []    # entries to merge
+        self.whitelist_added = 0
+
+    def take(self, table, key, literal, value, secret=False):
+        self.writes.append((table, key, literal))
+        self.apply.append({"name": "%s.%s" % (table, key), "secret": bool(secret),
+                           "show": "" if secret else _display(value)})
+
+    def refuse(self, name, reason, command=""):
+        self.skip.append({"name": name, "reason": reason, "command": command})
+
+    def report(self):
+        """The plan by name only: no value ever goes in the report."""
+        return {"channel": self.channel, "from_version": self.from_version,
+                "applied": [a["name"] + ("(secret)" if a["secret"] else "")
+                            for a in self.apply],
+                "whitelist_added": self.whitelist_added,
+                "skipped": self.skip, "was_on": self.was_on,
+                "reenter": self.reenter}
+
+
+def _plan_whitelist(plan, value, current):
+    if not isinstance(value, list):
+        plan.refuse("capture.whitelist", "must be a list of names and MACs")
+        return
+    mac = re.compile(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
+
+    def norm(entry):
+        entry = entry.strip()
+        return entry.upper() if mac.fullmatch(entry) else entry
+
+    have = {norm(e) for e in ((current.get("capture") or {}).get("whitelist") or [])
+            if isinstance(e, str)}
+    bad = 0
+    for entry in value:
+        if not isinstance(entry, str):
+            bad += 1
+            continue
+        entry = norm(entry)
+        if (not entry or len(entry) > WHITELIST_MAX
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in entry)):
+            bad += 1
+            continue
+        if entry not in have:
+            have.add(entry)
+            plan.whitelist.append(entry)
+    plan.whitelist_added = len(plan.whitelist)
+    if bad:
+        plan.refuse("capture.whitelist", "%d entr%s left out: not a network name or MAC"
+                    % (bad, "y" if bad == 1 else "ies"))
+
+
+def _plan_web_group(plan, group, current_web, confirm):
+    """Check the [web] login and listeners as one group; on any problem the
+    whole group is skipped and the image's own login stands."""
+    command = "sudo kestrel settings import FILE"
+    if plan.channel == "web":
+        for key in group:
+            plan.refuse("web." + key, "set from the terminal only", command)
+        return
+    group = dict(group)
+    tls = group.get("tls")
+    if tls is not None:
+        if isinstance(tls, bool):
+            tls = "on" if tls else "off"
+        if tls not in ("on", "off"):
+            plan.refuse("web.tls", "must be on or off")
+            del group["tls"]
+        elif tls == "off" and not (plan.channel == "terminal" and confirm.get("tls_off")):
+            if plan.channel == "terminal":
+                plan.confirm.append({"kind": "tls_off", "detail": ""})
+            plan.refuse("web.tls", "HTTPS stays on: turning it off is carried only "
+                        "from the terminal, after a question", "sudo kestrel web tls off")
+            del group["tls"]
+        else:
+            group["tls"] = tls
+    if not group:
+        return
+    post = dict(current_web)
+    post.update(group)
+    problem = None
+    auth = post.get("auth", "system")
+    for key in ("username", "password", "token"):
+        if key in group and (not isinstance(group[key], str) or len(group[key]) > MAX_STRING):
+            problem = "web.%s must be text" % key
+    ports = [post.get("port", 8080), post.get("tls_port", 8443)]
+    if problem:
+        pass
+    elif auth not in WEB_AUTH_MODES:
+        problem = "web.auth must be one of: %s" % ", ".join(WEB_AUTH_MODES)
+    elif auth == "basic" and not (post.get("username") and post.get("password")):
+        problem = "auth = basic needs its username and password in the file"
+    elif auth == "token" and not post.get("token"):
+        problem = "auth = token needs its token in the file"
+    elif auth == "system" and post.get("username") and not auth_account_ok(post["username"]):
+        problem = "the system login's account isn't a login account on this image"
+    elif post.get("bind", "management") not in WEB_IMPORT_BINDS:
+        problem = "web.bind comes back only as management"
+    elif any(isinstance(p, bool) or not isinstance(p, int) or not 1 <= p <= 65535
+             for p in ports):
+        problem = "the ports must be whole numbers from 1 to 65535"
+    elif ports[0] == ports[1]:
+        problem = "port and tls_port must differ"
+    if problem:
+        for key in sorted(group):
+            plan.refuse("web." + key, "the dashboard login and ports come back together "
+                        "or not at all, and the image's own stand: " + problem,
+                        "sudo kestrel web auth ...")
+        return
+    cs = config_set_module()
+    for key in WEB_GROUP:
+        if key not in group:
+            continue
+        value = group[key]
+        literal = str(value) if isinstance(value, int) else cs.toml_string(value)
+        plan.take("web", key, literal, value, secret=key in ("password", "token"))
+
+
+def _plan_plugin(plan, name, table, ctx):
+    where = "plugins." + name
+    if not isinstance(table, dict):
+        plan.refuse(where, "isn't a table")
+        return
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name not in ctx["plugins"]:
+        plan.refuse(where, "no plugin by that name is installed (copy it back, then "
+                    "import again from the terminal)", "sudo kestrel settings import FILE")
+        return
+    decl = ctx["plugins"][name][0]
+    if decl is None:
+        plan.refuse(where, "its declarations can't be read")
+        return
+    options = decl["options"]
+    network = "network" in decl["capabilities"]
+    post = dict(plugin_table(ctx["config"], name))
+    enable = None
+    for opt, value in table.items():
+        dotted = "%s.%s" % (where, opt)
+        if opt == "enabled":
+            if not isinstance(value, bool):
+                plan.refuse(dotted, "must be on or off")
+            else:
+                enable = value
+            continue
+        spec = options.get(opt)
+        if spec is None or not _BARE_KEY_RE.fullmatch(opt):
+            plan.refuse(dotted, "not an option of this plugin")
+            continue
+        spec = spec or {}
+        set_cmd = "sudo kestrel plugins enable %s --set %s=..." % (name, opt)
+        if spec.get("root_only") and plan.channel == "web":
+            plan.refuse(dotted, "set from the terminal only", set_cmd)
+            continue
+        if name == "updates" and opt in UPDATE_SOURCE and value != spec.get("default", ""):
+            if plan.channel == "boot":
+                plan.refuse(dotted, "where updates come from is set from the terminal "
+                            "only", set_cmd)
+                continue
+            if not ctx["confirm"].get("update_source"):
+                if not any(c["kind"] == "update_source" for c in plan.confirm):
+                    source = {k: table.get(k) for k in ("host", "repo") if k in table}
+                    plan.confirm.append({"kind": "update_source", "detail": ", ".join(
+                        "%s = %s" % (k, _display(v)) for k, v in source.items())})
+                plan.refuse(dotted, "where updates come from is set only after a question",
+                            set_cmd)
+                continue
+        if spec.get("type") == "dict":
+            if plan.channel == "web":
+                plan.refuse(dotted, "set from the terminal only", "sudo kestrel settings import FILE")
+                continue
+            try:
+                items = _dict_items(opt, value)
+            except ValueError as exc:
+                plan.refuse(dotted, str(exc))
+                continue
+            for key, literal in items:
+                plan.take("%s.%s" % (where, opt), key, literal, value[key])
+            post[opt] = value
+            continue
+        try:
+            literal = web_literal(opt, spec, value)
+        except ValueError as exc:
+            plan.refuse(dotted, str(exc))
+            continue
+        plan.take(where, opt, literal, value, secret=spec.get("secret"))
+        post[opt] = value
+    missing = [opt for opt, spec in options.items()
+               if (spec or {}).get("required") and "default" not in (spec or {})
+               and post.get(opt) in (None, "")]
+    if enable is True and network:
+        hint = SETUP_HINTS.get(name, "")
+        if missing:
+            hint = "re-enter %s first (the Plugins page, or sudo kestrel plugins enable %s)" % (
+                ", ".join(missing), name)
+            plan.reenter += ["%s.%s" % (where, m) for m in missing]
+        plan.was_on.append({"item": "plugin:" + name, "hint": hint})
+    elif enable is True and missing:
+        plan.refuse(where + ".enabled", "set %s first" % ", ".join(missing),
+                    "sudo kestrel plugins enable %s" % name)
+        plan.reenter += ["%s.%s" % (where, m) for m in missing]
+    elif enable is not None:
+        plan.take(where, "enabled", "true" if enable else "false", enable)
+
+
+def _plan_core(plan, table, key, value, ctx, web_group):
+    dotted = "%s.%s" % (table, key)
+    if dotted == "capture.whitelist":
+        _plan_whitelist(plan, value, ctx["config"])
+    elif dotted in ("capture.enabled", "agent.enabled"):
+        if value is True:
+            plan.was_on.append({"item": table, "hint": ""})
+        elif value is not False:
+            plan.refuse(dotted, "must be on or off")
+    elif dotted in ("daemon.enabled", "web.enabled"):
+        if value is not True:
+            plan.refuse(dotted, "an import never turns the %s off; do that by hand "
+                        "if you mean it" % ("dashboard" if table == "web" else "plugin host"))
+    elif dotted == "agent.model":
+        plan.refuse(dotted, "the model's path is the agent's own; bring models back "
+                    "with backup restore or an import", "sudo kestrel backup restore")
+    elif dotted in ("agent.algorithm", "agent.policy"):
+        if plan.channel == "web":
+            plan.refuse(dotted, "set on the Agent page")
+        elif key == "algorithm":
+            if value not in AGENT_ALGORITHMS:
+                plan.refuse(dotted, "must be one of: %s" % ", ".join(AGENT_ALGORITHMS))
+            else:
+                plan.take(table, key, config_set_module().toml_string(value), value)
+        elif value not in AGENT_POLICIES:
+            plan.refuse(dotted, "must be one of: %s" % ", ".join(AGENT_POLICIES))
+        elif value == "learned" and not has_agent_model(ctx["algorithm"]):
+            plan.was_on.append({"item": "learned-policy", "hint": (
+                "bring a model back first: sudo kestrel backup restore, or "
+                "sudo kestrel agent import FILE --algorithm %s" % ctx["algorithm"])})
+        else:
+            plan.take(table, key, config_set_module().toml_string(value), value)
+    elif table == "web" and key in WEB_GROUP:
+        web_group[key] = value
+    elif dotted in CONFIG_SETTABLE:
+        try:
+            plan.take(table, key, _config_literal(CONFIG_SETTABLE[dotted], value), value)
+        except ValueError as exc:
+            plan.refuse(dotted, str(exc))
+    elif dotted in TERMINAL_SETTABLE:
+        if plan.channel == "web":
+            plan.refuse(dotted, "set from the terminal only", "sudo kestrel settings import FILE")
+            return
+        try:
+            plan.take(table, key, _import_literal(TERMINAL_SETTABLE[dotted], value), value)
+        except ValueError as exc:
+            plan.refuse(dotted, str(exc))
+    else:
+        plan.refuse(dotted, "not a setting this release knows")
+
+
+def _leaves(node, prefix):
+    for key, value in node.items():
+        if isinstance(value, dict):
+            yield from _leaves(value, prefix + [key])
+        else:
+            yield ".".join(prefix), key, value
+
+
+def plan_import(data, channel, confirm=None, config=None, plugins=None):
+    """The import plan for parsed settings ``data`` on ``channel``. Raises
+    ImportRefused for a file that can't be imported at all."""
+    if channel not in IMPORT_CHANNELS:
+        raise ValueError("unknown channel %r" % channel)
+    if tomllib is None:
+        raise ImportRefused("this needs Python 3.11 or later (tomllib)")
+    if not isinstance(data, dict):
+        raise ImportRefused("this isn't a settings file")
+    header = check_settings_header(data)
+    if config is None:
+        try:
+            config = _read_toml(CONFIG, "the config")
+        except ExportError as exc:
+            raise ImportRefused(str(exc)) from None
+    ctx = {"config": config, "confirm": confirm or {},
+           "plugins": static_plugins() if plugins is None else plugins}
+    plan = _Plan(channel, header)
+    body = {k: v for k, v in data.items() if k != SETTINGS_HEADER}
+    agent_file = body.get("agent") if isinstance(body.get("agent"), dict) else {}
+    ctx["algorithm"] = agent_file.get("algorithm") if agent_file.get(
+        "algorithm") in AGENT_ALGORITHMS else (config.get("agent") or {}).get(
+        "algorithm", "RecurrentPPO")
+    web_group = {}
+    # The whitelist first, as the design's order has it; it only ever grows.
+    capture = body.get("capture")
+    if isinstance(capture, dict) and "whitelist" in capture:
+        _plan_whitelist(plan, capture["whitelist"], config)
+    for name, value in body.items():
+        if name == "plugins":
+            if not isinstance(value, dict):
+                plan.refuse("plugins", "isn't a table")
+                continue
+            for plugin, table in value.items():
+                _plan_plugin(plan, plugin, table, ctx)
+            continue
+        if not isinstance(value, dict):
+            plan.refuse(name, "a top-level key isn't a setting")
+            continue
+        for table, key, leaf in _leaves(value, [name]):
+            table, key = SETTINGS_RENAMES.get((table, key), (table, key))
+            if (table, key) == ("capture", "whitelist"):
+                continue
+            _plan_core(plan, table, key, leaf, ctx, web_group)
+    if web_group:
+        _plan_web_group(plan, web_group, config.get("web") or {}, ctx["confirm"])
+    # Secrets the file left out that are still unset here, to re-enter.
+    post = {}
+    for table, key, _literal in plan.writes:
+        post["%s.%s" % (table, key)] = True
+    for name in header["secrets_left_out"]:
+        if name in plan.reenter or post.get(name):
+            continue
+        if name.startswith("web."):
+            continue  # the login group says what it needs
+        _p, plugin, opt = name.split(".", 2)
+        if plugin in ctx["plugins"] and not plugin_table(config, plugin).get(opt):
+            plan.reenter.append(name)
+    order = {"capture": 0, "agent": 2, "learned-policy": 3}
+    plan.was_on.sort(key=lambda w: order.get(w["item"], 1))
+    return plan
+
+
+def write_plan(plan):
+    """Write the plan into config.toml in one atomic replace, under the config
+    lock; any failure leaves the file as it was. Returns the tables changed."""
+    cs = config_set_module()
+    changed = set()
+    with cs.config_lock(CONFIG):
+        with open(CONFIG, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        if plan.whitelist:
+            current = tomllib.loads(text)
+            have = [e for e in ((current.get("capture") or {}).get("whitelist") or [])
+                    if isinstance(e, str)]
+            merged = have + [e for e in plan.whitelist if e not in have]
+            if len(merged) > len(have):
+                text = cs.edit_text(text, "capture", "whitelist",
+                                    "[" + ", ".join(cs.toml_string(e) for e in merged) + "]")
+                changed.add("capture")
+        for table, key, literal in plan.writes:
+            text = cs.edit_text(text, table, key, literal)
+            changed.add(table)
+        if changed:
+            tomllib.loads(text)
+            cs.write_atomic(CONFIG, text)
+    return changed
+
+
+def _ensure_root_dir(path, mode):
+    """A root-owned folder (created if missing) that is not a link."""
+    try:
+        os.mkdir(path, mode)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        raise ImportRefused("%s isn't a folder this helper owns" % path)
+    os.chmod(path, mode)
+
+
+def _staged_path():
+    return os.path.join(IMPORT_DIR, "staged", "kestrel-settings.toml")
+
+
+def _read_capped(fd):
+    """Up to MAX_REQUEST + 1 bytes from ``fd`` (one more than allowed, so an
+    oversized file shows)."""
+    raw = b""
+    while len(raw) <= MAX_REQUEST:
+        chunk = os.read(fd, MAX_REQUEST + 1 - len(raw))
+        if not chunk:
+            break
+        raw += chunk
+    return raw
+
+
+def read_settings_file(path):
+    """The parsed settings file at ``path``: a regular file, not a link, at
+    most MAX_REQUEST bytes. Raises ImportRefused."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ImportRefused("can't open %s: %s" % (path, exc.strerror or exc)) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ImportRefused("%s isn't a regular file" % path)
+        raw = _read_capped(fd)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_REQUEST:
+        raise ImportRefused("it's larger than %d KB" % (MAX_REQUEST // 1024))
+    try:
+        return tomllib.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        raise ImportRefused("it isn't UTF-8 text") from None
+    except tomllib.TOMLDecodeError as exc:
+        raise ImportRefused("it isn't valid TOML: %s" % exc) from None
+
+
+def stage_boot_file(source=None):
+    """Move the boot partition's settings file into the root-only staging
+    folder, so the secrets it may hold leave the card's FAT partition before
+    anything else happens. Returns the staged path, or None when there's no
+    file. A file too large to be a settings file is removed and refused."""
+    source = source or BOOT_SETTINGS
+    try:
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ImportRefused("can't open %s: %s" % (source, exc.strerror or exc)) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ImportRefused("%s isn't a regular file; left where it is" % source)
+        raw = _read_capped(fd)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_REQUEST:
+        os.unlink(source)
+        raise ImportRefused("it was larger than %d KB, so it was removed"
+                            % (MAX_REQUEST // 1024))
+    _ensure_root_dir(IMPORT_DIR, 0o755)
+    _ensure_root_dir(os.path.dirname(_staged_path()), 0o700)
+    staged = _staged_path()
+    tmp = staged + ".tmp"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(out, "wb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, staged)
+    os.unlink(source)
+    return staged
+
+
+def write_import_report(report):
+    """The latest import's report, by name only: root-owned, readable by the
+    daemon for its "Turn these back on" card."""
+    import secrets as _secrets
+    _ensure_root_dir(IMPORT_DIR, 0o755)
+    report = dict(report)
+    report["id"] = _secrets.token_hex(8)
+    report["time"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    path = os.path.join(IMPORT_DIR, "report.json")
+    tmp = path + ".tmp"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=1, sort_keys=True)
+        handle.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    return report
+
+
+def read_import_report():
+    try:
+        with open(os.path.join(IMPORT_DIR, "report.json"), encoding="utf-8") as handle:
+            report = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return report if isinstance(report, dict) else None
+
+
+def _audit(plan, outcome):
+    """One journal line per import: the channel, counts and names, never a value."""
+    line = ("settings import (%s): %s; set %d: %s; skipped %d: %s; to turn back on: %s"
+            % (plan.channel, outcome, len(plan.apply),
+               ", ".join(a["name"] + ("(secret)" if a["secret"] else "") for a in plan.apply) or "-",
+               len(plan.skip), ", ".join(s["name"] for s in plan.skip) or "-",
+               ", ".join(w["item"] for w in plan.was_on) or "-"))
+    if plan.whitelist_added:
+        line += "; whitelist +%d" % plan.whitelist_added
+    _journal(line)
+
+
+def _journal(line):
+    if os.environ.get("PWN_SETTINGS_LOG_STDERR"):
+        sys.stderr.write("plugins-ctl: %s\n" % line)
+        return
+    try:
+        subprocess.run(["logger", "-t", "kestrel-settings", "--", line], check=False,
+                       timeout=10, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        sys.stderr.write("plugins-ctl: %s\n" % line)
+
+
+def restart_after_import(changed, daemon=True):
+    """After an import on a running device: restart what reads what changed,
+    and only if it's running (try-restart). The dashboard's import passes
+    daemon=False and restarts the daemon on a timer instead, after its reply."""
+    units = []
+    if changed and daemon:
+        units.append(DAEMON_SERVICE)
+    if any(t == "capture" or t.startswith("capture.") for t in changed):
+        units.append(CAPTURE_SERVICE)
+    if any(t == "agent" or t.startswith("agent.") for t in changed):
+        units.append(AGENT_SERVICE)
+    for unit in units:
+        try:
+            subprocess.run([SYSTEMCTL, "try-restart", "--no-block", unit], check=False,
+                           timeout=30, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return units
+
+
+def format_plan(plan, out):
+    w = out.write
+    if plan.apply or plan.whitelist_added:
+        w("Will set:\n")
+        if plan.whitelist_added:
+            w("  capture whitelist: add %d entr%s\n" % (
+                plan.whitelist_added, "y" if plan.whitelist_added == 1 else "ies"))
+        for item in plan.apply:
+            w("  %s = %s\n" % (item["name"], "(secret, not shown)" if item["secret"]
+                               else item["show"]))
+    else:
+        w("Nothing to set.\n")
+    if plan.skip:
+        w("Left out:\n")
+        for item in plan.skip:
+            w("  %s: %s%s\n" % (item["name"], item["reason"],
+                                " (%s)" % item["command"] if item["command"] else ""))
+    if plan.was_on:
+        w("These were on; turn them back on afterwards with 'sudo kestrel settings finish':\n")
+        for item in plan.was_on:
+            w("  %s%s\n" % (_was_on_label(item["item"]),
+                            " - " + item["hint"] if item["hint"] else ""))
+    if plan.reenter:
+        w("Re-enter (the file doesn't hold them): %s\n" % ", ".join(plan.reenter))
+
+
+def _was_on_label(item):
+    if item.startswith("plugin:"):
+        return "the %s plugin" % item[len("plugin:"):]
+    return {"capture": "capture", "agent": "the learning agent",
+            "learned-policy": "the learned policy"}.get(item, item)
+
+
+def _ask(question):
+    """A yes/no question on the terminal; anything but yes is no."""
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+            tty.write(question + " [y/N] ")
+            tty.flush()
+            answer = tty.readline().strip().lower()
+    except OSError:
+        return False
+    return answer in ("y", "yes")
+
+
+def _finish_import(plan, staged=None, restart=False):
+    """Write the plan and the report; returns an exit code."""
+    try:
+        changed = write_plan(plan)
+    except (OSError, ValueError) as exc:  # ConfigSetError is a ValueError
+        _audit(plan, "not written (%s)" % exc)
+        raise ImportRefused("couldn't write the config, so nothing changed: %s" % exc) from None
+    report = plan.report()
+    report["outcome"] = "applied"
+    write_import_report(report)
+    _audit(plan, "applied")
+    if staged:
+        try:
+            os.unlink(staged)
+        except FileNotFoundError:
+            pass
+    if restart:
+        units = restart_after_import(changed)
+        if units:
+            sys.stderr.write("Restarted what was running of: %s\n" % ", ".join(units))
+    return 0
+
+
+def _refused_report(channel, reason, staged):
+    report = {"channel": channel, "outcome": "refused", "reason": reason,
+              "staged": bool(staged), "applied": [], "skipped": [], "was_on": [],
+              "reenter": [], "whitelist_added": 0, "from_version": ""}
+    write_import_report(report)
+    _journal("settings import (%s): refused: %s%s" % (
+        channel, reason, "; kept for 'sudo kestrel settings import --retry' or "
+        "'--discard'" if staged else ""))
+
+
+def cmd_import_boot(source=None):
+    """settings-provision: the boot partition's file, once, before the
+    services start. Restarts nothing; never fails the unit for a bad file."""
+    try:
+        staged = stage_boot_file(source)
+    except ImportRefused as exc:
+        _refused_report("boot", str(exc), False)
+        return 0
+    if staged is None:
+        return 0
+    try:
+        plan = plan_import(read_settings_file(staged), "boot")
+        return _finish_import(plan, staged=staged)
+    except ImportRefused as exc:
+        _refused_report("boot", str(exc), True)
+        return 0
+
+
+def cmd_import_terminal(path, dry_run=False, yes=False, retry=False):
+    staged = _staged_path() if retry else None
+    if retry and not os.path.lexists(staged):
+        sys.stderr.write("There's no kept settings file to retry.\n")
+        return 1
+    try:
+        data = read_settings_file(staged or path)
+        confirm = {}
+        plan = plan_import(data, "terminal", confirm)
+        format_plan(plan, sys.stdout)
+        if dry_run:
+            return 0
+        interactive = os.isatty(0)
+        for question in plan.confirm:
+            if not interactive:
+                continue
+            if question["kind"] == "update_source":
+                confirm["update_source"] = _ask(
+                    "The file changes where updates come from (%s). Root will fetch "
+                    "code from there. Set it?" % (question["detail"] or "the token"))
+            elif question["kind"] == "tls_off":
+                confirm["tls_off"] = _ask(
+                    "The file turns HTTPS off: the dashboard's sign-in would go over "
+                    "plain HTTP. Turn it off?")
+        if any(confirm.values()):
+            plan = plan_import(data, "terminal", confirm)
+            sys.stdout.write("\nWith your answers:\n")
+            format_plan(plan, sys.stdout)
+        if not plan.apply and not plan.whitelist_added:
+            report = plan.report()
+            report["outcome"] = "applied"
+            write_import_report(report)
+            _audit(plan, "nothing to set")
+            if staged:
+                os.unlink(staged)
+            return 0
+        if not yes:
+            if not interactive:
+                sys.stderr.write("Not applied: add --yes, or run it in a terminal.\n")
+                return 1
+            if not _ask("Apply these settings?"):
+                sys.stderr.write("Aborted; nothing changed.\n")
+                return 1
+        return _finish_import(plan, staged=staged, restart=True)
+    except ImportRefused as exc:
+        sys.stderr.write("Not imported: %s. Nothing changed.\n" % exc)
+        return 1
+
+
+def cmd_import_discard():
+    staged = _staged_path()
+    if not os.path.lexists(staged):
+        sys.stderr.write("There's no kept settings file.\n")
+        return 0
+    os.unlink(staged)
+    report = read_import_report()
+    if report and report.get("staged"):
+        report["staged"] = False
+        report["outcome"] = "discarded"
+        write_import_report(report)
+    _journal("settings import: the kept settings file was discarded")
+    sys.stderr.write("Deleted the kept settings file.\n")
+    return 0
+
+
+def pending_items(report=None, config=None):
+    """The report's "turn these back on" items that are still off now."""
+    report = report if report is not None else read_import_report()
+    if not report:
+        return []
+    if config is None:
+        config = load_config()
+    pending = []
+    for entry in report.get("was_on") or []:
+        item = entry.get("item") if isinstance(entry, dict) else None
+        if not isinstance(item, str):
+            continue
+        if item in ("capture", "agent"):
+            on = (config.get(item) or {}).get("enabled") is True
+        elif item == "learned-policy":
+            on = (config.get("agent") or {}).get("policy") == "learned"
+        elif item.startswith("plugin:"):
+            on = plugin_table(config, item[len("plugin:"):]).get("enabled") is True
+        else:
+            continue
+        if not on:
+            pending.append(entry)
+    return pending
+
+
+def cmd_import_status():
+    report = read_import_report()
+    w = sys.stdout.write
+    if not report:
+        w("No settings import has run on this device.\n")
+        return 0
+    w("Last settings import: %s, from the %s, %s.\n" % (
+        report.get("time", "?"), {"boot": "boot partition", "terminal": "terminal",
+                                  "web": "dashboard"}.get(report.get("channel"), "?"),
+        report.get("outcome", "?")))
+    if report.get("outcome") == "refused":
+        w("Why: %s\n" % report.get("reason", "?"))
+        if report.get("staged") and os.path.lexists(_staged_path()):
+            w("The file is kept: fix it and run 'sudo kestrel settings import --retry', "
+              "or 'sudo kestrel settings import --discard'.\n")
+        return 0
+    if report.get("from_version"):
+        w("Exported by: %s\n" % report["from_version"])
+    w("Set: %d setting(s)%s.\n" % (len(report.get("applied") or []), (
+        ", whitelist +%d" % report["whitelist_added"]) if report.get("whitelist_added") else ""))
+    for item in report.get("skipped") or []:
+        if isinstance(item, dict):
+            w("  left out %s: %s\n" % (item.get("name"), item.get("reason")))
+    if report.get("reenter"):
+        w("Re-enter: %s\n" % ", ".join(report["reenter"]))
+    pending = pending_items(report)
+    if pending:
+        w("Still off (sudo kestrel settings finish):\n")
+        for item in pending:
+            w("  %s%s\n" % (_was_on_label(item["item"]),
+                            " - " + item["hint"] if item.get("hint") else ""))
+    return 0
+
+
+def cmd_import_pending():
+    """The still-off items, one per line, for `kestrel settings finish`."""
+    for item in pending_items():
+        print(item["item"])
+    return 0
+
+
+def _plan_reply(plan):
+    """A plan for the dashboard: names, non-secret values and reasons. A secret
+    is only ever "set", never its value."""
+    return {"from_version": plan.from_version,
+            "apply": [{"name": a["name"], "secret": a["secret"],
+                       "show": "" if a["secret"] else a["show"]} for a in plan.apply],
+            "whitelist_added": plan.whitelist_added,
+            "skip": list(plan.skip), "was_on": list(plan.was_on),
+            "reenter": list(plan.reenter)}
+
+
+def apply_settings_import(change, config):
+    """A settings file uploaded on the dashboard:
+
+      {"target": "settings-import", "data": {...}, "dry_run": bool}
+
+    ``data`` is the file as the daemon parsed it; nothing the daemon checked is
+    trusted. The plan is made from scratch here on the "web" channel, which can
+    set only what the dashboard's own pages can: never a root_only option, a
+    terminal-only key, the [web] login or an enable behind the authorized-use
+    acknowledgment (those are listed to turn back on). A dry run returns the
+    plan; otherwise it is written in one atomic replace, reported, and the
+    services that read what changed are restarted after the reply."""
+    data = change.get("data")
+    dry_run = change.get("dry_run")
+    if not isinstance(data, dict) or not isinstance(dry_run, bool):
+        return {"ok": False, "error": "bad request"}
+    try:
+        plan = plan_import(data, "web", config=config)
+    except ImportRefused as exc:
+        return {"ok": False, "error": "Not imported: %s. Nothing changed." % exc}
+    reply = {"ok": True, "plan": _plan_reply(plan), "changed": [], "restart": False}
+    if dry_run:
+        return reply
+    if not plan.apply and not plan.whitelist_added:
+        changed = set()
+        outcome = "nothing to set"
+    else:
+        try:
+            changed = write_plan(plan)
+        except (OSError, ValueError) as exc:  # ConfigSetError is a ValueError
+            _audit(plan, "not written (%s)" % exc)
+            return {"ok": False, "error": "couldn't write the config, so nothing "
+                    "changed: %s" % exc}
+        outcome = "applied"
+    report = plan.report()
+    report["outcome"] = "applied"
+    report = write_import_report(report)
+    _audit(plan, outcome)
+    reply["changed"] = sorted(changed)
+    reply["report_id"] = report["id"]
+    # Restarted after the reply (cmd_apply), so the page gets its answer first.
+    reply["settings_changed"] = sorted(changed)
+    return reply
+
+
+# The card's items, in the order they're turned on: capture first (the agent
+# needs it, and its acknowledgment covers the plugins), then the plugins, then
+# the agent and its policy.
+_FINISH_ORDER = {"capture": 0, "agent": 2, "learned-policy": 3}
+
+
+def apply_settings_finish(change, config):
+    """The dashboard's "Turn these back on" card:
+
+      {"target": "settings-finish", "items": ["capture", "plugin:wpa-sec", ...],
+       "ack": bool}
+
+    Only an item root's own import report lists as on before, and that is still
+    off now, is acted on; anything else in ``items`` is ignored. Each goes
+    through the same check as its own page (capture, the plugin's enable, the
+    agent), so the acknowledgment is recorded only when ``ack`` is true, as the
+    capture switch does. One reply covers them all, with one daemon restart if
+    a plugin came on, so a restart can't cut the list short."""
+    items = change.get("items")
+    ack = change.get("ack")
+    if (not isinstance(items, list) or not all(isinstance(i, str) for i in items)
+            or (ack is not None and not isinstance(ack, bool))):
+        return {"ok": False, "error": "bad request"}
+    pending = {p["item"]: p for p in pending_items(config=config)}
+    wanted = sorted((i for i in set(items) if i in pending),
+                    key=lambda i: (_FINISH_ORDER.get(i, 1), i))
+    ack_part = {"ack": True} if ack is True else {}
+    results, restart = [], False
+    for item in wanted:
+        if item == "capture":
+            reply = apply_capture(dict({"target": "capture", "enabled": True}, **ack_part))
+        elif item.startswith("plugin:"):
+            reply = apply_change(dict({"plugin": item[len("plugin:"):],
+                                       "enabled": True}, **ack_part))
+        elif item == "agent":
+            reply = apply_agent({"target": "agent", "enabled": True})
+        else:  # learned-policy
+            algorithm = (load_config().get("agent") or {}).get("algorithm", "RecurrentPPO")
+            if not has_agent_model(algorithm):
+                reply = {"ok": False, "error": pending[item].get("hint")
+                         or "there's no trained model for the agent yet"}
+            else:
+                reply = apply_agent({"target": "agent", "policy": "learned"})
+        restart = restart or bool(reply.get("ok") and reply.get("restart"))
+        results.append({"item": item, "ok": bool(reply.get("ok")),
+                        "need_ack": bool(reply.get("need_ack")),
+                        "error": "" if reply.get("ok") else str(reply.get("error") or "not applied")})
+    sys.stderr.write("plugins-ctl apply: settings-finish via web: %s\n" % (
+        ", ".join("%s %s" % (r["item"], "on" if r["ok"] else "not on")
+                  for r in results) or "nothing to do"))
+    return {"ok": True, "results": results, "restart": restart}
+
+
+def cmd_import_settings(args):
+    if args[:1] == ["--boot"]:
+        return cmd_import_boot(args[1] if len(args) > 1 else None)
+    if args == ["--status"]:
+        return cmd_import_status()
+    if args == ["--pending"]:
+        return cmd_import_pending()
+    if args == ["--discard"]:
+        return cmd_import_discard()
+    dry_run = yes = retry = False
+    path = None
+    for arg in args:
+        if arg == "--dry-run":
+            dry_run = True
+        elif arg in ("--yes", "-y"):
+            yes = True
+        elif arg == "--retry":
+            retry = True
+        elif arg.startswith("-") or path is not None:
+            sys.stderr.write("plugins-ctl: unknown option for import-settings: %s\n" % arg)
+            return 2
+        else:
+            path = arg
+    if retry == (path is not None):
+        sys.stderr.write("plugins-ctl: give a settings file, or --retry\n")
+        return 2
+    return cmd_import_terminal(path, dry_run=dry_run, yes=yes, retry=retry)
+
+
 def main(argv):
     if len(argv) < 2:
         sys.stderr.write(__doc__)
@@ -1776,6 +2885,8 @@ def main(argv):
         return cmd_checkauth()
     if cmd == "export-settings":
         return cmd_export_settings(argv[2:])
+    if cmd == "import-settings":
+        return cmd_import_settings(argv[2:])
     sys.stderr.write(__doc__)
     return 2
 

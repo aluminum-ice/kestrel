@@ -118,6 +118,17 @@ Usage: $PROG <command>
                      Write the settings changed from the defaults to a file
                      (mode 0600) to carry to a new image; secrets are left out
                      unless --with-secrets, which asks first
+  settings import FILE [--dry-run] [--yes]
+                     Bring a settings file's settings back: shows what it will
+                     set and leave out, then asks. Capture, the agent and
+                     plugins that send data stay off (see 'settings finish')
+  settings import --retry | --discard
+                     Try the kept boot-partition file again, or delete it
+  settings status    What the last import set, left out, and what's still off
+  settings finish [--only ITEM,...]
+                     Turn back on what was on before (capture, the agent,
+                     plugins that send data); asks for the authorized-use
+                     acknowledgment when it's needed
   help               Show this help
 USAGE
 }
@@ -2364,12 +2375,93 @@ settings_export() {
     settings_not_carried
 }
 
+# `settings import` brings a settings file back (plugins-ctl import-settings
+# checks every setting, shows the plan, asks, and writes config.toml at once or
+# not at all). Nothing gated comes back on by itself: `settings finish` turns
+# those back on through the same commands a person would run, and asks for the
+# authorized-use acknowledgment, never assuming it.
+settings_import() {
+    need_root
+    plugins_ctl import-settings "$@"
+}
+
+settings_finish() {
+    need_root
+    local only="" a item ans algo
+    local -a items=() todo=()
+    while [ $# -gt 0 ]; do
+        a=$1; shift
+        case "$a" in
+            --only) [ $# -gt 0 ] || die "--only needs a list (capture,agent,wpa-sec,...)"; only=$1; shift ;;
+            *) die "unknown option for 'settings finish': $a" ;;
+        esac
+    done
+    mapfile -t items < <(plugins_ctl import-settings --pending)
+    for item in "${items[@]}"; do
+        [ -n "$item" ] || continue
+        if [ -n "$only" ]; then
+            case ",$only," in
+                *",$item,"*|*",${item#plugin:},"*) ;;
+                *) continue ;;
+            esac
+        fi
+        todo+=("$item")
+    done
+    if [ "${#todo[@]}" -eq 0 ]; then
+        log "nothing from the last settings import is waiting to be turned back on"
+        return 0
+    fi
+    echo "These were on before the import:"
+    for item in "${todo[@]}"; do
+        case "$item" in
+            capture) echo "  - capture" ;;
+            agent) echo "  - the learning agent" ;;
+            learned-policy) echo "  - the learned policy" ;;
+            plugin:*) echo "  - the ${item#plugin:} plugin" ;;
+        esac
+    done
+    # Capture and plugins that send data need the authorized-use
+    # acknowledgment on this image. It's asked here, never assumed, and a
+    # person's typed "yes" is what records it.
+    local need_ack=no
+    for item in "${todo[@]}"; do
+        case "$item" in capture|plugin:*) need_ack=yes ;; esac
+    done
+    if [ "$need_ack" = yes ] && ! capture_acked; then
+        [ -t 0 ] || die "turning these back on needs the authorized-use acknowledgment; run this in a terminal"
+        printf '\n%s\n%s\n\nDo you confirm you are authorized to test the networks in range? Type yes to confirm: ' \
+            "$CAPTURE_ACK_TEXT" "$PLUGINS_NET_ACK_TEXT"
+        read -r ans || ans=
+        [ "$ans" = yes ] || { log "nothing turned on (acknowledgment not given)"; return 1; }
+        capture_ack_record
+    fi
+    for item in "${todo[@]}"; do
+        case "$item" in
+            capture) ( cmd_capture_enable ) || log "capture didn't come back on; see above" ;;
+            agent) ( cmd_agent_enable ) || log "the agent didn't come back on; see above" ;;
+            learned-policy)
+                algo=$(cfg agent.algorithm RecurrentPPO)
+                if agent_has_model "$algo"; then
+                    ( cmd_agent_set --policy learned ) || log "the learned policy wasn't set; see above"
+                else
+                    log "the learned policy needs a model first: sudo $PROG backup restore, or sudo $PROG agent import FILE --algorithm $algo"
+                fi
+                ;;
+            plugin:*) ( cmd_plugins_enable "${item#plugin:}" ) \
+                || log "the ${item#plugin:} plugin didn't come back on; see above" ;;
+        esac
+    done
+}
+
 cmd_settings() {
     local sub=${1:-}
     [ $# -gt 0 ] && shift || true
     case "$sub" in
         export) settings_export "$@" ;;
-        *) die "usage: sudo $PROG settings export [-o FILE] [--with-secrets [--yes]]" ;;
+        import) settings_import "$@" ;;
+        status) plugins_ctl import-settings --status ;;
+        finish) settings_finish "$@" ;;
+        *) die "usage: sudo $PROG settings export [-o FILE] [--with-secrets [--yes]] | import FILE [--dry-run] [--yes] | import --retry|--discard | status | finish [--only ITEM,...]" ;;
     esac
 }
 

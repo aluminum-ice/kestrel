@@ -244,6 +244,14 @@ class Demo:
         web.management_addresses = lambda interfaces=None: [("bnep0", "192.168.44.1"),
                                                             ("wlan0", None)]
         web.ACK_FILE = ack
+        self._ack = ack
+        self._workdir = workdir
+        # From 1.0.15 the dashboard reads root's settings-import report for its
+        # "Settings imported" card: point it, and the card's done-file, into
+        # the work directory (empty unless a figure asks for the card).
+        if hasattr(web, "settingsimport"):
+            web.settingsimport.IMPORT_DIR = os.path.join(workdir, "settings-import")
+            web.web_state_dir = lambda: os.path.join(workdir, "kestrel-web")
         web._agent_has_model = lambda algorithm, agent_dir=None: True
         web._read_update_state = lambda path=None: copy.deepcopy(self.update_state)
         web._read_update_run_state = lambda path=None: {}
@@ -491,6 +499,41 @@ class Demo:
             channel=d._scan_channel(self.agent, True),
             env=d._environment_state(cfg, True))
 
+    def set_scenario(self, scenario):
+        """Put the demo in a figure's ``scenario``: "update-available" (an
+        in-place upgrade on offer), "settings-imported" (the card after a
+        settings import, on an image not yet acknowledged), or neither."""
+        self.set_update_available(scenario == "update-available")
+        self._set_settings_imported(scenario == "settings-imported")
+
+    def _set_settings_imported(self, imported):
+        web = self.web
+        if not hasattr(web, "settingsimport"):
+            if imported:
+                raise RuntimeError("this release has no settings import")
+            return
+        report = os.path.join(web.settingsimport.IMPORT_DIR, "report.json")
+        if not imported:
+            web.ACK_FILE = self._ack
+            if os.path.exists(report):
+                os.unlink(report)
+            return
+        # Network plugins the demo has off, as an import lists them; the card
+        # shows the acknowledgment box only while the image has none.
+        os.makedirs(os.path.dirname(report), exist_ok=True)
+        with open(report, "w", encoding="utf-8") as handle:
+            json.dump({"id": "0123456789abcdef", "channel": "boot", "outcome": "applied",
+                       "from_version": "1.0.14", "time": "2026-12-01T10:00:00Z",
+                       "applied": [], "skipped": [], "reenter": ["plugins.wpa-sec.api_key"],
+                       "whitelist_added": 0,
+                       "was_on": [
+                           {"item": "plugin:wpa-sec", "hint": "re-enter api_key first (the "
+                            "Plugins page, or sudo kestrel plugins enable wpa-sec)"},
+                           {"item": "plugin:ntfy", "hint": ""},
+                           {"item": "plugin:backup", "hint": "set up its SSH key first: "
+                            "sudo kestrel backup setup"}]}, handle)
+        web.ACK_FILE = os.path.join(self._workdir, "no-capture-ack")
+
     def set_update_available(self, available):
         """Switch the updates plugin's shared state between "up to date" on
         this release and "an in-place upgrade to this release is available"."""
@@ -523,6 +566,23 @@ class Demo:
             return eink._compose_image(state, mood, voice)
         finally:
             eink.context.options, eink._pack = saved
+
+    def face_pack_faces(self, pack, box=(105, 54)):
+        """Every mood's face in face pack ``pack``, as ``[(mood, image)]`` in
+        the library's own mood order, each a 1-bit image fitted into ``box``
+        by the release's eink_face library (1.2+, which has face packs)."""
+        eink = self._instance(self.eink_name)
+        lib = type(eink)._compose_image.__globals__.get("face")
+        if not hasattr(lib, "FacePack"):
+            raise RuntimeError("this release has no face packs")
+        faces = lib.FacePack(pack)
+        out = []
+        for mood in lib.FACES:
+            img = faces.image(mood, box)
+            if img is None:
+                raise RuntimeError("face pack %r has no face for %r" % (pack, mood))
+            out.append((mood, img))
+        return out
 
     # -- serving -----------------------------------------------------------------
     def serve(self):

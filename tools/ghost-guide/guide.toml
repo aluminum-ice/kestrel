@@ -145,3 +145,33 @@ source = "eink"
 eink_options = { face_pack = "kestrel" }
 alt = "The e-ink face drawn with the built-in kestrel face pack"
 caption = "The built-in kestrel face pack: the bird's face in place of the text emoticon, with the same voice and status rows."
+
+[[figure]]
+key = "face-pack-kestrel"
+after = "eink-ws27-the-animated-face"
+since = "1.0.14"
+source = "face-pack"
+pack = "kestrel"
+alt = "Every face in the built-in kestrel face pack, one per mood, each labelled with its mood: looking left and right, happy, sleeping, awake, bored, intense, cool, grateful, excited, motivated, demotivated, smart, lonely, sad, angry, friend, broken, debug, upload, tired, level up, determined, focused and searching"
+caption = "Every face in the kestrel pack, labelled by mood. The face shows the mood the device is in; the pack only changes how it looks."
+
+[[figure]]
+key = "phone-settings-import"
+after = "bringing-your-settings-back"
+since = "1.0.15"
+path = "/settings"
+focus = "Bring back settings saved"
+lift = 90
+alt = "The Import settings section at the bottom of Advanced settings: a file field and a Preview button"
+caption = "Import settings, at the bottom of Advanced settings: choose the saved file and preview what it changes before anything is written."
+
+[[figure]]
+key = "phone-settings-imported-card"
+after = "bringing-your-settings-back"
+since = "1.0.15"
+path = "/"
+scenario = "settings-imported"
+focus = "Settings imported"
+lift = 12
+alt = "The dashboard's Settings imported card: three plugins that send data, each ticked to turn back on, the authorized-use confirmation unticked, and Turn them back on and Not now buttons"
+caption = "After an import, anything that transmits or sends data stays off. The dashboard lists it to turn back on, and the authorized-use box is never ticked for you."

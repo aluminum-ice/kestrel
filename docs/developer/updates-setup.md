@@ -48,7 +48,7 @@ Releases come in two channels, told apart by the tag: a stable release is
 `X.Y.Z`, a beta is `X.Y.Z-beta.N` and is published as a Forgejo pre-release
 (see [Cutting a release](releasing.md#beta-releases)). By default the plugin
 only offers stable releases. Turn on the `beta` option from the terminal to
-also be offered betas: `sudo kestrel plugins set updates beta=true` (the
+also be offered betas: `sudo kestrel plugins enable updates --set beta=true` (the
 settings page shows it read-only, since root's update engine acts on it; see
 [Security model](#security-model)):
 

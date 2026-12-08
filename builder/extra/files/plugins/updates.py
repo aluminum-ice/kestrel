@@ -203,7 +203,7 @@ class Updates(Plugin):
         # release newer than that beta is out.
         # root_only (beta, backup_timeout_seconds, timeout): root's update
         # engine acts on them too, so like repo/host/token they're set only
-        # from the terminal: sudo kestrel plugins set updates beta=true.
+        # from the terminal: sudo kestrel plugins enable updates --set beta=true.
         "beta": {"type": "bool", "default": False, "root_only": True,
                  "help": "Also offer beta (X.Y.Z-beta.N) releases. Turning it "
                          "off never downgrades a device already on a beta. "
