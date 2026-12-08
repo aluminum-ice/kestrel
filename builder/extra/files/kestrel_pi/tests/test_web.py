@@ -3953,3 +3953,158 @@ def test_a_plugin_page_is_logged_with_the_plugin_name():
     # anything odd in the name is left as the pattern
     assert web._route_label(Rule, {"name": "a b\n"}) == "/plugins/<name>/<path:subpath>"
     assert web._route_label(None, {}) == "(unmatched)"
+
+
+# -- settings import (Settings page upload, the "Turn these back on" card) -----
+
+SETTINGS_FILE = (b'[kestrel-settings]\nformat = 1\nfrom_version = "1.0.14"\n'
+                 b'secrets = true\nsecrets_left_out = []\n\n'
+                 b'[capture.scan]\nmode = "autohunt"\n\n'
+                 b'[plugins.wpa-sec]\nenabled = true\napi_key = "SECRETVALUE"\n')
+IMPORT_PLAN = {"from_version": "1.0.14", "whitelist_added": 0, "skip": [], "reenter": [],
+               "apply": [{"name": "capture.scan.mode", "secret": False, "show": '"autohunt"'},
+                         {"name": "plugins.wpa-sec.api_key", "secret": True, "show": ""}],
+               "was_on": [{"item": "plugin:wpa-sec", "hint": ""}]}
+
+
+def _import_client(monkeypatch, tmp_path, replies=None, web_cfg=BASIC):
+    from kestrel_pi import settingsimport
+
+    monkeypatch.setattr(settingsimport, "IMPORT_DIR", str(tmp_path / "settings-import"))
+    monkeypatch.setattr(web, "web_state_dir", lambda: str(tmp_path / "kestrel-web"))
+    return _client(monkeypatch, tmp_path, web_cfg, replies=replies)
+
+
+def _upload(client, data=SETTINGS_FILE, csrf=None, **kw):
+    import io
+
+    if csrf is None:
+        csrf = _csrf(client.get("/settings", headers=_basic()).get_data(as_text=True))
+    return client.post("/settings/import", headers=_basic(), content_type="multipart/form-data",
+                       data={"csrf": csrf, "settings": (io.BytesIO(data), "kestrel-settings.toml")},
+                       **kw)
+
+
+def test_the_settings_page_offers_an_import_only_with_controls_on(monkeypatch, tmp_path):
+    client, _ = _import_client(monkeypatch, tmp_path)
+    body = client.get("/settings", headers=_basic()).get_data(as_text=True)
+    assert 'id="import"' in body and 'name="settings"' in body
+    client, _ = _import_client(monkeypatch, tmp_path, web_cfg={"auth": "none"})
+    body = client.get("/settings").get_data(as_text=True)
+    assert 'name="settings"' not in body and "sudo kestrel settings import FILE" in body
+
+
+def test_the_import_preview_asks_root_and_never_shows_a_secret(monkeypatch, tmp_path):
+    client, sent = _import_client(monkeypatch, tmp_path,
+                                  replies=[{"ok": True, "plan": IMPORT_PLAN}])
+    resp = _upload(client)
+    body = resp.get_data(as_text=True)
+    assert resp.status_code == 200
+    assert sent[0]["target"] == "settings-import" and sent[0]["dry_run"] is True
+    assert sent[0]["data"]["capture"]["scan"]["mode"] == "autohunt"
+    assert "SECRETVALUE" not in body
+    assert "plugins.wpa-sec.api_key</code> = set (not shown)" in body
+    assert "The wpa-sec plugin" in body and 'name="preview"' in body
+
+
+def test_the_import_is_refused_without_https_csrf_or_a_settings_file(monkeypatch, tmp_path):
+    client, sent = _import_client(monkeypatch, tmp_path)
+    csrf = _csrf(client.get("/settings", headers=_basic()).get_data(as_text=True))
+    assert _upload(client, csrf="wrong").status_code == 400
+    resp = _upload(client, csrf=csrf, environ_base=OFFBOX)        # plain HTTP, off the device
+    assert resp.status_code in (401, 403)
+    assert _upload(client, data=b"not = [toml", csrf=csrf).status_code == 400
+    assert _upload(client, data=b"[capture]\nenabled = true\n", csrf=csrf).status_code == 400
+    assert _upload(client, data=b'[kestrel-settings]\nwhen = 2026-12-01\n',
+                   csrf=csrf).status_code == 400
+    assert sent == []
+
+
+def test_the_import_applies_only_its_own_preview_once(monkeypatch, tmp_path):
+    import re
+
+    client, sent = _import_client(monkeypatch, tmp_path, replies=[
+        {"ok": True, "plan": IMPORT_PLAN},
+        {"ok": True, "plan": IMPORT_PLAN, "changed": ["capture.scan"], "report_id": "ab12"}])
+    body = _upload(client).get_data(as_text=True)
+    pid = re.search(r'name="preview" value="([^"]+)"', body).group(1)
+    csrf = _csrf(body)
+    resp = client.post("/settings/import/apply", headers=_basic(),
+                       data={"csrf": csrf, "preview": pid})
+    assert resp.status_code == 200 and "Settings imported" in resp.get_data(as_text=True)
+    assert sent[1]["dry_run"] is False and sent[1]["data"] == sent[0]["data"]
+    again = client.post("/settings/import/apply", headers=_basic(),
+                        data={"csrf": csrf, "preview": pid})
+    assert again.status_code == 400 and "expired" in again.get_data(as_text=True)
+    assert len(sent) == 2
+
+
+def test_a_preview_belongs_to_the_session_that_made_it():
+    from kestrel_pi.settingsimport import PreviewStore
+
+    now = [0.0]
+    store = PreviewStore(clock=lambda: now[0])
+    pid = store.put(("session", "pi", 1), {"x": 1})
+    assert store.take(pid, ("session", "pi", 2)) is None
+    pid = store.put(("session", "pi", 1), {"x": 1})
+    now[0] = 601
+    assert store.take(pid, ("session", "pi", 1)) is None
+    for _ in range(20):
+        store.put("o", {})
+    assert len(store) <= 8
+
+
+def _report(tmp_path, report):
+    import json as _json
+
+    d = tmp_path / "settings-import"
+    d.mkdir(exist_ok=True)
+    (d / "report.json").write_text(_json.dumps(report))
+
+
+def test_the_card_lists_what_was_on_and_never_ticks_the_acknowledgment(monkeypatch, tmp_path):
+    client, _ = _import_client(monkeypatch, tmp_path)
+    _report(tmp_path, {"id": "ab12", "outcome": "applied",
+                       "was_on": [{"item": "capture", "hint": ""},
+                                  {"item": "plugin:wpa-sec", "hint": "Re-enter the API key"}]})
+    body = client.get("/", headers=_basic()).get_data(as_text=True)
+    assert "These were on before" in body
+    assert 'name="item" value="capture" checked' in body
+    assert 'name="item" value="plugin:wpa-sec" checked' in body
+    assert 'name="ack" value="yes">' in body
+    assert 'name="ack" value="yes" checked' not in body
+    assert "Re-enter the API key" in body
+
+
+def test_the_card_sends_the_ack_only_when_ticked_and_hides_once_dismissed(monkeypatch, tmp_path):
+    client, sent = _import_client(monkeypatch, tmp_path, replies=[
+        {"ok": True, "results": [{"item": "capture", "ok": False, "need_ack": True,
+                                  "error": "confirm"}], "restart": False}])
+    _report(tmp_path, {"id": "ab12", "outcome": "applied",
+                       "was_on": [{"item": "capture", "hint": ""}]})
+    csrf = _csrf(client.get("/", headers=_basic()).get_data(as_text=True))
+    resp = client.post("/settings/import/finish", headers=_basic(),
+                       data={"csrf": csrf, "id": "ab12", "action": "on", "item": "capture"})
+    assert sent == [{"target": "settings-finish", "items": ["capture"]}]
+    assert "authorized-use confirmation" in resp.get_data(as_text=True)
+    resp = client.post("/settings/import/finish", headers=_basic(),
+                       data={"csrf": csrf, "id": "ab12", "action": "dismiss"})
+    assert resp.status_code == 303
+    assert "These were on before" not in client.get("/", headers=_basic()).get_data(as_text=True)
+    assert (tmp_path / "kestrel-web" / "settings-import-done").read_text().split() == ["ab12"]
+
+
+def test_the_card_says_how_to_retry_a_refused_boot_file(monkeypatch, tmp_path):
+    client, _ = _import_client(monkeypatch, tmp_path)
+    _report(tmp_path, {"id": "cd34", "outcome": "refused", "staged": True,
+                       "reason": "this isn't a settings file"})
+    body = client.get("/", headers=_basic()).get_data(as_text=True)
+    assert "settings import --retry" in body and "settings import --discard" in body
+
+
+def test_with_https_off_the_upload_is_still_refused_off_the_device(monkeypatch, tmp_path):
+    client, sent = _import_client(monkeypatch, tmp_path, web_cfg=dict(BASIC, tls="off"))
+    body = client.get("/settings", headers=_basic(), environ_base=OFFBOX).get_data(as_text=True)
+    assert 'name="settings"' not in body and "uploaded only over HTTPS" in body
+    resp = _upload(client, csrf=_csrf(body), environ_base=OFFBOX)
+    assert resp.status_code == 403 and sent == []

@@ -561,3 +561,150 @@ def test_the_boot_script_is_installed_and_its_unit_enabled():
         playbook = handle.read()
     assert "src: settings-provision.sh, dest: settings-provision" in playbook
     assert "name: kestrel-settings-provision.service" in playbook
+
+
+# -- the dashboard's targets (settings-import, settings-finish) ------------------
+
+def _web(env, body, dry_run):
+    return ctl.apply_change({"target": "settings-import", "data": _file(body),
+                             "dry_run": dry_run})
+
+
+def test_the_dashboard_preview_writes_nothing_and_never_returns_a_secret(env):
+    before = open(_live(env), "rb").read()
+    reply = _web(env, {"capture": {"scan": {"mode": "autohunt"}, "enabled": True},
+                       "plugins": {"wpa-sec": {"api_key": SECRET, "enabled": True}}}, True)
+    assert reply["ok"] and not reply.get("settings_changed")
+    assert open(_live(env), "rb").read() == before
+    assert SECRET not in json.dumps(reply)
+    shown = {a["name"]: a for a in reply["plan"]["apply"]}
+    assert shown["plugins.wpa-sec.api_key"]["secret"] and shown["plugins.wpa-sec.api_key"]["show"] == ""
+    assert shown["capture.scan.mode"]["show"] == '"autohunt"'
+    assert [w["item"] for w in reply["plan"]["was_on"]] == ["capture", "plugin:wpa-sec"]
+    assert not os.path.exists(os.path.join(ctl.IMPORT_DIR, "report.json"))
+
+
+def test_the_dashboard_apply_plans_again_on_the_web_channel(env):
+    reply = _web(env, {"capture": {"scan": {"mode": "autohunt"}},
+                       "plugins": {"updates": {"beta": True}},
+                       "web": {"auth": "basic", "username": "operator", "password": SECRET}},
+                 False)
+    assert reply["ok"] and reply["settings_changed"] == ["capture.scan"]
+    config = _config(env)
+    assert config["capture"]["scan"]["mode"] == "autohunt"
+    assert config["web"]["auth"] == "system"          # the login is terminal only
+    assert ctl.plugin_table(config, "updates").get("beta", False) is False  # root_only
+    report = ctl.read_import_report()
+    assert report["channel"] == "web" and report["id"] == reply["report_id"]
+    assert SECRET not in json.dumps(report)
+
+
+def test_the_dashboard_import_needs_the_web_controls_and_a_good_request(env):
+    assert ctl.apply_change({"target": "settings-import", "data": "not a dict",
+                             "dry_run": True})["error"] == "bad request"
+    assert ctl.apply_change({"target": "settings-import", "data": _file({}),
+                             "dry_run": "yes"})["error"] == "bad request"
+    assert "Not imported" in ctl.apply_change(
+        {"target": "settings-import", "data": {"capture": {}}, "dry_run": True})["error"]
+    cs.set_value(_live(env), "web", "auth", '"none"')
+    reply = _web(env, {"capture": {"scan": {"mode": "autohunt"}}}, False)
+    assert not reply["ok"] and "controls are off" in reply["error"]
+
+
+def test_the_dashboard_web_restart_waits_for_the_reply(env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ctl, "restart_daemon", lambda: calls.append("daemon"))
+    monkeypatch.setattr(ctl, "restart_after_import",
+                        lambda changed, daemon=True: calls.append(("units", daemon)))
+    monkeypatch.setattr(ctl, "apply_change", lambda change: {
+        "ok": True, "settings_changed": ["capture.scan"]})
+    monkeypatch.setattr(ctl.sys, "stdin", type("S", (), {"buffer": __import__("io").BytesIO(b"{}")})())
+    ctl.cmd_apply()
+    assert calls == [("units", False), "daemon"]
+
+
+def _finish_env(env, monkeypatch, body):
+    ctl._finish_import(_plan(env, body))
+    sent = []
+
+    def capture(change):
+        sent.append(dict(change))
+        if not os.path.exists(ctl.ACK_FILE) and change.get("ack") is not True:
+            return {"ok": False, "need_ack": True, "error": "confirm"}
+        open(ctl.ACK_FILE, "w").close()
+        cs.set_value(_live(env), "capture", "enabled", "true")
+        return {"ok": True, "restart": False}
+
+    def agent(change):
+        sent.append(dict(change))
+        return {"ok": True, "restart": False}
+
+    monkeypatch.setattr(ctl, "apply_capture", capture)
+    monkeypatch.setattr(ctl, "apply_agent", agent)
+    return sent
+
+
+def test_turning_items_back_on_goes_through_each_items_own_check(env, monkeypatch):
+    sent = _finish_env(env, monkeypatch, {
+        "capture": {"enabled": True}, "agent": {"enabled": True},
+        "plugins": {"census": {"enabled": True}}})
+    reply = ctl.apply_change({"target": "settings-finish", "ack": True,
+                              "items": ["agent", "plugin:census", "capture",
+                                        "plugin:memtemp", "power"]})
+    assert reply["ok"]
+    assert [r["item"] for r in reply["results"]] == ["capture", "plugin:census", "agent"]
+    assert all(r["ok"] for r in reply["results"])
+    assert sent[0] == {"target": "capture", "enabled": True, "ack": True}
+    assert sent[1] == {"target": "agent", "enabled": True}
+    assert ctl.plugin_table(_config(env), "census")["enabled"] is True
+    assert reply["restart"] is True   # once, for the plugin
+
+
+def test_turning_items_back_on_never_acknowledges_by_itself(env, monkeypatch):
+    sent = _finish_env(env, monkeypatch, {"capture": {"enabled": True},
+                                          "plugins": {"census": {"enabled": True}}})
+    reply = ctl.apply_change({"target": "settings-finish",
+                              "items": ["capture", "plugin:census"]})
+    assert [(r["item"], r["ok"], r["need_ack"]) for r in reply["results"]] == [
+        ("capture", False, True), ("plugin:census", False, True)]
+    assert "ack" not in sent[0]
+    assert not os.path.exists(ctl.ACK_FILE)
+    assert ctl.plugin_table(_config(env), "census").get("enabled", False) is False
+    assert reply["restart"] is False
+
+
+def test_only_items_still_off_from_roots_report_are_turned_on(env, monkeypatch):
+    sent = _finish_env(env, monkeypatch, {"plugins": {"census": {"enabled": True}}})
+    reply = ctl.apply_change({"target": "settings-finish", "ack": True,
+                              "items": ["capture", "agent", "plugin:wpa-sec"]})
+    assert reply["results"] == [] and sent == []
+    assert ctl.apply_change({"target": "settings-finish", "items": "capture"})["error"] == "bad request"
+    assert ctl.apply_change({"target": "settings-finish", "items": [],
+                             "ack": "yes"})["error"] == "bad request"
+
+
+def test_the_learned_policy_is_turned_on_only_with_a_model(env, monkeypatch):
+    sent = _finish_env(env, monkeypatch, {"agent": {"policy": "learned"}})
+    reply = ctl.apply_change({"target": "settings-finish", "items": ["learned-policy"]})
+    (result,) = reply["results"]
+    assert not result["ok"] and result["error"] and sent == []
+    monkeypatch.setattr(ctl, "has_agent_model", lambda algorithm: True)
+    reply = ctl.apply_change({"target": "settings-finish", "items": ["learned-policy"]})
+    assert reply["results"][0]["ok"] and sent == [{"target": "agent", "policy": "learned"}]
+
+
+def test_the_dashboard_card_and_root_agree_on_what_is_still_off(env):
+    import sys
+    sys.path.insert(0, os.path.join(FILES, "kestrel_pi"))
+    from kestrel_pi import settingsimport
+
+    plan = _plan(env, {"capture": {"enabled": True}, "agent": {"enabled": True,
+                                                               "policy": "learned"},
+                       "plugins": {"census": {"enabled": True}, "wpa-sec": {"enabled": True}}})
+    ctl._finish_import(plan)
+    report = ctl.read_import_report()
+    for table, key in (("plugins.census", "enabled"), ("agent", "enabled")):
+        cs.set_value(_live(env), table, key, "true")
+        config = _config(env)
+        assert ([p["item"] for p in settingsimport.pending(report, config)]
+                == [p["item"] for p in ctl.pending_items(report, config)])

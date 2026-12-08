@@ -1130,6 +1130,10 @@ def apply_change(change):
         return apply_backup(change, config)
     if change.get("target") == "remote-train":
         return apply_remote_train(change, config)
+    if change.get("target") == "settings-import":
+        return apply_settings_import(change, config)
+    if change.get("target") == "settings-finish":
+        return apply_settings_finish(change, config)
     name = change.get("plugin")
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
         return {"ok": False, "error": "bad plugin name"}
@@ -1506,6 +1510,9 @@ def cmd_apply():
         run_backup_restore()
     if reply.get("backup_now"):
         run_backup_now()
+    if reply.get("settings_changed"):
+        restart_after_import(reply["settings_changed"], daemon=False)
+        restart_daemon()
     # A refused change is an answer, not a failure (as in cmd_checkauth): a
     # non-zero exit would leave a "failed" kestrel-plugins-apply@ instance.
     return 0
@@ -2465,11 +2472,12 @@ def _journal(line):
         sys.stderr.write("plugins-ctl: %s\n" % line)
 
 
-def restart_after_import(changed):
-    """After a terminal import on a running device: restart what reads what
-    changed, and only if it's running (try-restart)."""
+def restart_after_import(changed, daemon=True):
+    """After an import on a running device: restart what reads what changed,
+    and only if it's running (try-restart). The dashboard's import passes
+    daemon=False and restarts the daemon on a timer instead, after its reply."""
     units = []
-    if changed:
+    if changed and daemon:
         units.append(DAEMON_SERVICE)
     if any(t == "capture" or t.startswith("capture.") for t in changed):
         units.append(CAPTURE_SERVICE)
@@ -2710,6 +2718,115 @@ def cmd_import_pending():
     for item in pending_items():
         print(item["item"])
     return 0
+
+
+def _plan_reply(plan):
+    """A plan for the dashboard: names, non-secret values and reasons. A secret
+    is only ever "set", never its value."""
+    return {"from_version": plan.from_version,
+            "apply": [{"name": a["name"], "secret": a["secret"],
+                       "show": "" if a["secret"] else a["show"]} for a in plan.apply],
+            "whitelist_added": plan.whitelist_added,
+            "skip": list(plan.skip), "was_on": list(plan.was_on),
+            "reenter": list(plan.reenter)}
+
+
+def apply_settings_import(change, config):
+    """A settings file uploaded on the dashboard:
+
+      {"target": "settings-import", "data": {...}, "dry_run": bool}
+
+    ``data`` is the file as the daemon parsed it; nothing the daemon checked is
+    trusted. The plan is made from scratch here on the "web" channel, which can
+    set only what the dashboard's own pages can: never a root_only option, a
+    terminal-only key, the [web] login or an enable behind the authorized-use
+    acknowledgment (those are listed to turn back on). A dry run returns the
+    plan; otherwise it is written in one atomic replace, reported, and the
+    services that read what changed are restarted after the reply."""
+    data = change.get("data")
+    dry_run = change.get("dry_run")
+    if not isinstance(data, dict) or not isinstance(dry_run, bool):
+        return {"ok": False, "error": "bad request"}
+    try:
+        plan = plan_import(data, "web", config=config)
+    except ImportRefused as exc:
+        return {"ok": False, "error": "Not imported: %s. Nothing changed." % exc}
+    reply = {"ok": True, "plan": _plan_reply(plan), "changed": [], "restart": False}
+    if dry_run:
+        return reply
+    if not plan.apply and not plan.whitelist_added:
+        changed = set()
+        outcome = "nothing to set"
+    else:
+        try:
+            changed = write_plan(plan)
+        except (OSError, ValueError) as exc:  # ConfigSetError is a ValueError
+            _audit(plan, "not written (%s)" % exc)
+            return {"ok": False, "error": "couldn't write the config, so nothing "
+                    "changed: %s" % exc}
+        outcome = "applied"
+    report = plan.report()
+    report["outcome"] = "applied"
+    report = write_import_report(report)
+    _audit(plan, outcome)
+    reply["changed"] = sorted(changed)
+    reply["report_id"] = report["id"]
+    # Restarted after the reply (cmd_apply), so the page gets its answer first.
+    reply["settings_changed"] = sorted(changed)
+    return reply
+
+
+# The card's items, in the order they're turned on: capture first (the agent
+# needs it, and its acknowledgment covers the plugins), then the plugins, then
+# the agent and its policy.
+_FINISH_ORDER = {"capture": 0, "agent": 2, "learned-policy": 3}
+
+
+def apply_settings_finish(change, config):
+    """The dashboard's "Turn these back on" card:
+
+      {"target": "settings-finish", "items": ["capture", "plugin:wpa-sec", ...],
+       "ack": bool}
+
+    Only an item root's own import report lists as on before, and that is still
+    off now, is acted on; anything else in ``items`` is ignored. Each goes
+    through the same check as its own page (capture, the plugin's enable, the
+    agent), so the acknowledgment is recorded only when ``ack`` is true, as the
+    capture switch does. One reply covers them all, with one daemon restart if
+    a plugin came on, so a restart can't cut the list short."""
+    items = change.get("items")
+    ack = change.get("ack")
+    if (not isinstance(items, list) or not all(isinstance(i, str) for i in items)
+            or (ack is not None and not isinstance(ack, bool))):
+        return {"ok": False, "error": "bad request"}
+    pending = {p["item"]: p for p in pending_items(config=config)}
+    wanted = sorted((i for i in set(items) if i in pending),
+                    key=lambda i: (_FINISH_ORDER.get(i, 1), i))
+    ack_part = {"ack": True} if ack is True else {}
+    results, restart = [], False
+    for item in wanted:
+        if item == "capture":
+            reply = apply_capture(dict({"target": "capture", "enabled": True}, **ack_part))
+        elif item.startswith("plugin:"):
+            reply = apply_change(dict({"plugin": item[len("plugin:"):],
+                                       "enabled": True}, **ack_part))
+        elif item == "agent":
+            reply = apply_agent({"target": "agent", "enabled": True})
+        else:  # learned-policy
+            algorithm = (load_config().get("agent") or {}).get("algorithm", "RecurrentPPO")
+            if not has_agent_model(algorithm):
+                reply = {"ok": False, "error": pending[item].get("hint")
+                         or "there's no trained model for the agent yet"}
+            else:
+                reply = apply_agent({"target": "agent", "policy": "learned"})
+        restart = restart or bool(reply.get("ok") and reply.get("restart"))
+        results.append({"item": item, "ok": bool(reply.get("ok")),
+                        "need_ack": bool(reply.get("need_ack")),
+                        "error": "" if reply.get("ok") else str(reply.get("error") or "not applied")})
+    sys.stderr.write("plugins-ctl apply: settings-finish via web: %s\n" % (
+        ", ".join("%s %s" % (r["item"], "on" if r["ok"] else "not on")
+                  for r in results) or "nothing to do"))
+    return {"ok": True, "results": results, "restart": restart}
 
 
 def cmd_import_settings(args):
