@@ -742,6 +742,7 @@
         - { src: capture-launch.sh, dest: capture-launch }
         - { src: capture-collect.py, dest: capture-collect }
         - { src: capture-whitelist-provision.sh, dest: capture-whitelist-provision }
+        - { src: settings-provision.sh, dest: settings-provision }
 
   # Owned root:pi, mode 0640: plugin options can hold operator secrets
   # (wpa-sec/wigle tokens), so the file is not world-readable. The daemon runs
@@ -767,6 +768,15 @@
   - name: enable the kestrel capture whitelist pre-load service
     systemd:
       name: kestrel-capture-whitelist-provision.service
+      enabled: yes
+
+  # Enable the settings import from the boot partition. Inert unless a staged
+  # kestrel-settings.toml is present (ConditionPathExists); it brings the
+  # settings back before the services start. It never turns capture, the agent
+  # or a plugin that sends data on.
+  - name: enable the kestrel settings import service
+    systemd:
+      name: kestrel-settings-provision.service
       enabled: yes
   ## END kestrel capture ##
 
