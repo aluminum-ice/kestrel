@@ -36,7 +36,7 @@ OUT = os.path.join(HERE, "out")
 STABLE_TAG = re.compile(r"^\d+\.\d+\.\d+$")
 MARKER = re.compile(r"<!-- kestrel-guide release=(\S+) content=(\w+) -->")
 # Figure sizes when screenshots are skipped (diff without --shots).
-DEFAULT_DIMS = {"eink": (824, 560), "phone": (904, 1908)}
+DEFAULT_DIMS = {"eink": (824, 560), "face-pack": (2030, 1168), "phone": (904, 1908)}
 
 
 def die(message):
@@ -152,7 +152,7 @@ class Build:
         else the local screenshot path."""
         figs = []
         for fig in self.cfg["figure"]:
-            kind = "eink" if fig.get("source") == "eink" else "phone"
+            kind = fig.get("source") if fig.get("source") in DEFAULT_DIMS else "phone"
             _path, width, height = self.shots.get(fig["key"], (None,) + DEFAULT_DIMS[kind])
             src = (srcs or {}).get(fig["key"], "shots/%s.png" % fig["key"])
             figs.append(dict(fig, html=render.figure_html(
