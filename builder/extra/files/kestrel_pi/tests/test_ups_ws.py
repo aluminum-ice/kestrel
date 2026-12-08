@@ -35,11 +35,13 @@ def _loader(tmp_path, *names):
                   search_paths=[PLUGIN_DIR], logger=logging.getLogger("test.ups_ws"))
 
 
-def test_ups_ws_loads_with_no_health_note(tmp_path):
+def test_ups_ws_loads_and_says_nothing_about_deprecation(tmp_path):
+    # Only deprecation is checked: the poll thread starts at load and, on a
+    # host without python3-smbus, may already have noted that by now.
     loader = _loader(tmp_path, "ups-ws")
     try:
         assert "ups-ws" in {r.name for r in loader.load_all()}
-        assert loader.records["ups-ws"].instance.context.health_note == ""
+        assert "deprecat" not in loader.records["ups-ws"].instance.context.health_note.lower()
     finally:
         loader.unload_all(timeout=5)
 
