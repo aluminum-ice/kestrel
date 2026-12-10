@@ -670,7 +670,7 @@ def load_pack_png(path, box):
         return None
     try:
         from PIL import Image
-        with Image.open(io.BytesIO(data)) as im:
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as im:
             if im.format != "PNG" or max(im.size) > PACK_MAX_SIDE or min(im.size) < 1:
                 return None
             rgba = im.convert("RGBA")
