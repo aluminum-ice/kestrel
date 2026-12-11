@@ -1,8 +1,8 @@
 # The Ghost guide publisher (tools/ghost-guide), run on a desktop, not in CI.
 # flask/numpy/cryptography are for the release's own kestrel_pi package and
 # plugins, which the screenshots run on a demo device (the census plugin's
-# helper files import cryptography; cryptography is the image's pin). After installing, also run
-# `playwright install webkit` (see README.md).
+# helper files import cryptography; cryptography is the image's pin). After
+# installing, also run `playwright install webkit` (see README.md).
 flask==3.1.3
 markdown-it-py==3.0.0
 numpy==2.5.4
