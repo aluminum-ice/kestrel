@@ -1,0 +1,9 @@
+{
+  "practices": "1.0.0",
+  "profiles": [
+    "public",
+    "security-tool"
+  ],
+  "push": "ask",
+  "deferred": "docs/developer/deferred.md"
+}
