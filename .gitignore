@@ -212,3 +212,9 @@ kestrel-beta-check-*
 
 # census-report CSV output (tools/census-report)
 census-*.csv
+
+# Added by claude-practices.
+.env.*
+*.pyc
+.venv/
+.DS_Store
