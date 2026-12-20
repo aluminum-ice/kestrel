@@ -130,6 +130,16 @@ These override convenience, never this repo's own rules: where those are more sp
 - Same kind, same treatment: an unexplained asymmetry is a bug. Session timers die with the session; durable reminders go in the owner's calendar. (13.6, 13.7)
 <!-- claude-practices:principles END -->
 
+## How the practices apply here
+
+Where a practices skill assumes something this repo does differently, this section wins (decided 2026-12-20).
+
+- **Design docs live outside the repo.** This repo is public and a security tool, and its designs weigh attacks and trade-offs that don't belong in it. So there is no `docs/design/` here: design docs and implementation plans go in the private scratch folder outside the repository (`~/scratch/design/design-<name>.md` or `plan-<name>.md`), are never committed, and only the resulting change lands in a PR. The design-doc skill's shape still applies to them: what was checked, with sources and dates (and what wasn't), the alternatives and why not, steps with stop points, blast radius, rollback, verification and non-goals, accepted with a dated line and amended rather than rewritten.
+- **Releases are the Release workflow.** A release is a dispatch of `.forgejo/workflows/main.yml` (`release_version`, `update_kind`), which builds, tags and publishes on the forge; nothing is tagged or pushed from a clone, so the release skill's worktree, tag and push steps don't apply. What does apply, before every dispatch: `main` is up to date and green, every commit in `git log --oneline` and `git diff --stat` since the last release tag is accounted for (that review is also how `update_kind` is set, see "Setting `update_kind`"), and the dispatch itself is the maintainer's go. Afterwards, check the published manifest's `kind` and the notes against what was intended.
+- **Lessons live in this file.** A rule learned while working on this repo goes here (or in the doc it belongs to); a session's memory only points to it. The exceptions stay private and out of the repo: security weaknesses, held work tied to unreleased plans, and contributor credits not yet published.
+- **Work files stay outside the repo.** Drafts of PR, issue and release-note bodies, review copies, check outputs and scripts made for one task go in the same private scratch folder, never in the repo. Delete your own once they're used; never delete anything the maintainer put there. A beta-check report or anything else holding real data is deleted once reviewed unless the maintainer keeps it.
+- **Posts follow the blog-post skill.** Every post about Kestrel, Ghost or LinkedIn, is made in the maintainer's blog repo through its pipeline (draft first, scheduled only on the maintainer's go), with the blog-post skill's rules. Reddit release posts follow the same rules: every claim has a recorded source, first-person text claims only what the maintainer said or decided, the post says what was decided and what Claude did, nothing sensitive on any surface (text, figures, alt text, file names) with a dated leak check, and no unfixed weakness. Kestrel's own parts stay in every post: the responsible-use paragraph (capture ships off, the explicit authorization, own or permitted networks only), screenshots from the demo fixture, and a respectful, never antagonistic, tone toward pwnagotchi.
+
 ## Layout
 
 | Path | Purpose |
