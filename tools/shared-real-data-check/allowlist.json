@@ -1,0 +1,43 @@
+{
+  "_doc": "Per-repo exceptions to real_data_check.py. Each entry: {\"value\": ..., \"why\": ...}. Keys: emails (full address), ipv4, macs (prefix), hashes, paths (glob, skipped entirely: use sparingly).",
+  "emails": [
+    {
+      "value": "patches@3ntropy.io",
+      "why": "The project's published role address (CONTRIBUTING.md), also allowed by this repo's own check."
+    },
+    {
+      "value": "security@3ntropy.io",
+      "why": "The project's published role address (SECURITY.md), also allowed by this repo's own check."
+    }
+  ],
+  "ipv4": [
+    {
+      "value": "1.0.10.7",
+      "why": "Not an address: part of a release file name (kestrel-1.0.10.7z) in the release-prune tests."
+    },
+    {
+      "value": "1.0.11.7",
+      "why": "Not an address: part of a release file name (kestrel-1.0.11.7z) in the release-prune tests."
+    },
+    {
+      "value": "1.0.9.7",
+      "why": "Not an address: part of a release file name (kestrel-1.0.9.7z) in the release-prune tests."
+    },
+    {
+      "value": "11.0.0.1",
+      "why": "A test value just outside 10.0.0.0/8: the census tests check the private-range edges."
+    },
+    {
+      "value": "172.32.0.1",
+      "why": "A test value just outside 172.16.0.0/12: the census tests check the private-range edges."
+    }
+  ],
+  "macs": [],
+  "hashes": [
+    {
+      "value": "$6$rpiospublic$IdjDhs9BWgsMS9GaagrukxeyvrJyqKSRV7/tXs8iSGrRgJCK2HMgSWUSsEqiF5hIpkgC2ESP4gL7G8a1AjOqr/",
+      "why": "The documented default pi/raspberry hash in builder/config.yml, also allowed by this repo's own check."
+    }
+  ],
+  "paths": []
+}
