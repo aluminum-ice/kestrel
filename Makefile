@@ -157,6 +157,9 @@ lint:
 	# Nothing real in the repo: placeholder MACs/emails only, no keys, tokens,
 	# captures or device data (CLAUDE.md, "Nothing real in the repo").
 	python3 tools/real-data-check/real_data_check.py
+	# The shared check from claude-practices runs beside it: each catches things
+	# the other doesn't (dynamic-DNS names, for one).
+	python3 tools/shared-real-data-check/real_data_check.py
 
 # Unit tests: the kestrel_pi package (needs pytest and flask/requests), the
 # real-data check and the release tooling (.forgejo). Run on the build host and
@@ -165,6 +168,7 @@ lint:
 test:
 	cd builder/extra/files/kestrel_pi && python3 -m pytest -q
 	python3 -m pytest -q tools/real-data-check
+	python3 -m pytest -q tools/shared-real-data-check
 	python3 -m pytest -q .forgejo
 
 clean:
