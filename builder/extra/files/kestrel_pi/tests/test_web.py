@@ -2417,7 +2417,7 @@ def test_update_confirm_softer_note_when_two_links_are_up(monkeypatch):
 
 def test_wbr_breaks_hosts_and_paths_but_not_decimals():
     pytest.importorskip("flask")
-    assert web._wbr("war-mango.DDNS.net") == "war-mango.<wbr>DDNS.<wbr>net"
+    assert web._wbr("my-pi.example.net") == "my-pi.<wbr>example.<wbr>net"
     assert web._wbr("pi@host:/srv/x") == "pi@<wbr>host:<wbr>/<wbr>srv/<wbr>x"
     # Decimals and versions keep their dots (no mid-number break).
     assert web._wbr("393.7") == "393.7"
